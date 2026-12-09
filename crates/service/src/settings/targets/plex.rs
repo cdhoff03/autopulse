@@ -49,7 +49,8 @@ pub struct Plex {
 ///   other library types keep the scan-only behaviour);
 /// - an `add` event succeeds once Plex lists a live part at the exact path. If a part
 ///   was already listed there before the scan (same-path upgrade), its size must change
-///   or Plex must be seen updating or rescanning the library first;
+///   or Plex must be seen updating or rescanning a library that was idle before the
+///   scan (a scan already running then may have dropped ours);
 /// - a `remove` event succeeds once no live part remains at the path (or under the
 ///   directory). Plex must drop missing parts: keep its default "empty trash
 ///   automatically after every scan" or set `empty_trash`;
@@ -563,9 +564,13 @@ impl Plex {
 
         let client = self.get_client()?;
         let mut url = get_url(&self.url)?.join(&format!("library/sections/{}/all", library.key))?;
+        // Filter on the last component only; exact matching stays local, where
+        // separators and case follow `RuntimePath` rules.
+        let runtime_path = RuntimePath::new(path);
+        let filter = runtime_path.normal_components().last().unwrap_or(path);
         url.query_pairs_mut()
             .append_pair("type", item_type)
-            .append_pair("file", path);
+            .append_pair("file", filter);
 
         let res = client.get(url).perform().await?;
         let lib: LibraryResponse = res.json().await?;
@@ -573,8 +578,8 @@ impl Plex {
         Ok(Some(lib.media_container.metadata.unwrap_or_default()))
     }
 
-    /// Live items listing `path` across `libraries`, `None` when none of them
-    /// supports path lookups. Cached per round so a batch repeats no lookups.
+    /// Live items listing `path` across `libraries`, `None` when any of them does
+    /// not support path lookups. Cached per round so a batch repeats no lookups.
     async fn find_live_items(
         &self,
         libraries: &[Library],
@@ -582,7 +587,6 @@ impl Plex {
         matcher: fn(&str, &str) -> bool,
         cache: &mut PathCache,
     ) -> anyhow::Result<Option<Vec<Metadata>>> {
-        let mut supported = false;
         let mut matched = vec![];
 
         for library in libraries {
@@ -596,8 +600,8 @@ impl Plex {
                 }
             };
 
-            let Some(items) = items else { continue };
-            supported = true;
+            // Any library without an item listing makes the path unverifiable.
+            let Some(items) = items else { return Ok(None) };
             matched.extend(items.into_iter().filter(|item| {
                 live_matching_parts(std::slice::from_ref(item), path, matcher)
                     .next()
@@ -605,7 +609,7 @@ impl Plex {
             }));
         }
 
-        Ok(supported.then_some(matched))
+        Ok((!libraries.is_empty()).then_some(matched))
     }
 
     /// Records what Plex lists for the path before scanning. `None` when the path's
@@ -623,7 +627,7 @@ impl Plex {
             .find_live_items(&libraries, path, matcher, cache)
             .await?
         else {
-            warn!("cannot verify '{path}': no movie or show library to look it up in");
+            warn!("cannot verify '{path}': not every matching library is a movie or show library");
             return Ok(None);
         };
 
@@ -685,11 +689,13 @@ impl Plex {
         // Bounds a slow final round so a large batch cannot stall the runner.
         let hard_deadline = deadline + timeout.max(std::time::Duration::from_secs(10));
 
-        // Library scan state when the batch started, to recognise scans that start
-        // and finish between polls.
+        // Library scan state read before our scans, to recognise scans that start and
+        // finish between polls. A library already updating then gives no signal: its
+        // scan may have dropped ours, so only a size change counts there.
         let baseline: HashMap<String, Option<u64>> = pending
             .iter()
             .flat_map(|item| item.libraries.iter())
+            .filter(|library| library.refreshing != Some(true))
             .map(|library| (library.key.clone(), library.scanned_at))
             .collect();
         let mut observed_updating: HashSet<String> = HashSet::new();
@@ -700,10 +706,10 @@ impl Plex {
             let refreshing: HashSet<String> = match self.libraries().await {
                 Ok(libraries) => {
                     for library in &libraries {
-                        let rescanned = baseline
-                            .get(&library.key)
-                            .is_some_and(|before| library.scanned_at > *before);
-                        if rescanned || library.refreshing == Some(true) {
+                        let Some(before) = baseline.get(&library.key) else {
+                            continue;
+                        };
+                        if library.scanned_at > *before || library.refreshing == Some(true) {
                             observed_updating.insert(library.key.clone());
                         }
                     }
@@ -899,9 +905,9 @@ impl TargetProcess for Plex {
                     Ok(Some(pending)) => verifications.push(pending),
                     Ok(None) => verify_expectation = None,
                     Err(e) => {
+                        // Still scan; the event fails and retries.
                         error!("failed to read Plex state before scanning '{ev_path}': {e:#}");
                         *succeeded_entry = false;
-                        continue;
                     }
                 }
             }

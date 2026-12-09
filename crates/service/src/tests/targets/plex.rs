@@ -357,14 +357,20 @@ async fn unmatched_path_does_not_empty_trash() {
 const SEARCH: &str = "GET /plex/library/search?includeCollections=1&includeExternalMedia=1&searchTypes=movies%2Cpeople%2Ctv&limit=100&query=Show";
 const REFRESH_ITEM: &str = "PUT /plex/library/metadata/5/refresh";
 
-/// Section `file` lookup for a path in the TV (show) library.
-fn lookup(path: &str) -> &'static str {
+/// Section `file` lookup (last path component) in the given section.
+fn section_lookup(section: &str, item_type: &str, path: &str) -> &'static str {
+    let name = path.rsplit('/').next().unwrap();
     let mut url = reqwest::Url::parse("http://plex/").unwrap();
     url.query_pairs_mut()
-        .append_pair("type", "4")
-        .append_pair("file", path);
+        .append_pair("type", item_type)
+        .append_pair("file", name);
     let query = url.query().unwrap();
-    Box::leak(format!("GET /plex/library/sections/1/all?{query}").into_boxed_str())
+    Box::leak(format!("GET /plex/library/sections/{section}/all?{query}").into_boxed_str())
+}
+
+/// Section `file` lookup for a path in the TV (show) library.
+fn lookup(path: &str) -> &'static str {
+    section_lookup("1", "4", path)
 }
 
 fn kind_event(id: &str, kind: &str) -> ScanEvent {
@@ -749,7 +755,7 @@ async fn failed_scan_is_not_verified() {
 
 #[tokio::test]
 async fn lookup_errors_fail_verification() {
-    // Before the scan: the event is not scanned and retries.
+    // Before the scan: the path is still scanned, but the event retries.
     let ev = kind_event("one", "remove");
     assert!(verified(
         verify(0, 1),
@@ -757,6 +763,7 @@ async fn lookup_errors_fail_verification() {
         vec![
             (LIBRARIES, 200, libraries(json!(false))),
             (lookup(ONE), 500, json!({})),
+            (SCAN, 200, json!({})),
         ]
     )
     .await
@@ -843,4 +850,78 @@ async fn verified_remove_after_empty_trash() {
         .await,
         vec!["one"]
     );
+}
+
+#[tokio::test]
+async fn scan_signals_from_an_already_busy_library_do_not_verify_same_path_upgrades() {
+    // The section was updating before our scan: that scan may have dropped ours, so
+    // its refreshing flag and scannedAt bump say nothing about our file.
+    let ev = kind_event("one", "add");
+    assert!(verified(
+        verify(1, 1),
+        &[&ev],
+        vec![
+            (LIBRARIES, 200, libraries(json!(true))),
+            (lookup(ONE), 200, listed_sized(ONE, 1)),
+            (SCAN, 200, json!({})),
+            (LIBRARIES, 200, libraries(json!(true))),
+            (LIBRARIES, 200, scanned_libraries()),
+            (lookup(ONE), 200, listed_sized(ONE, 1)),
+        ]
+    )
+    .await
+    .is_empty());
+}
+
+#[tokio::test]
+async fn movie_libraries_are_looked_up_by_movie_type() {
+    let path = "/other/Film (2020)/Film (2020).mkv";
+    let mut ev = kind_event("one", "add");
+    ev.file_path = path.to_string();
+    let scan = "GET /plex/library/sections/2/refresh?path=%2Fother%2FFilm+%282020%29";
+    assert_eq!(
+        process_with_config(
+            json!({"rewrite": null, "verify": {"enabled": true, "timeout": 0, "interval": 1}}),
+            &[&ev],
+            vec![
+                (LIBRARIES, 200, libraries(json!(false))),
+                (section_lookup("2", "1", path), 200, none_listed()),
+                (scan, 200, json!({})),
+                (LIBRARIES, 200, libraries(json!(false))),
+                (section_lookup("2", "1", path), 200, listed(path)),
+            ],
+            false,
+        )
+        .await,
+        vec!["one"]
+    );
+}
+
+#[tokio::test]
+async fn a_matching_library_without_item_listing_makes_the_path_unverifiable() {
+    // A nested music library under the TV location: the remove keeps the
+    // scan-only behaviour instead of trusting the broader show library.
+    let mut libs = libraries(json!(false));
+    libs["MediaContainer"]["Directory"]
+        .as_array_mut()
+        .unwrap()
+        .push(
+            json!({"title": "Music", "key": "3", "type": "artist", "refreshing": false,
+            "scannedAt": 100, "Location": [{"path": "/media/Show"}]}),
+        );
+    let ev = kind_event("one", "remove");
+    let music_scan = "GET /plex/library/sections/3/refresh?path=%2Fmedia%2FShow";
+    let result = process_with_config(
+        verify(0, 1),
+        &[&ev],
+        vec![
+            (LIBRARIES, 200, libs),
+            // Both libraries match and are scanned; neither is looked up.
+            (music_scan, 200, json!({})),
+            (SCAN, 200, json!({})),
+        ],
+        false,
+    )
+    .await;
+    assert_eq!(result, vec!["one"]);
 }
