@@ -613,6 +613,31 @@ async fn same_path_upgrade_waits_for_plex_to_rescan() {
 }
 
 #[tokio::test]
+async fn same_path_upgrade_does_not_count_a_scan_that_is_still_running() {
+    // Final round: Plex is still refreshing the section, so the unchanged part has
+    // not necessarily been re-read. A failed status read gives no scan signal either.
+    for status in [
+        (LIBRARIES, 200, libraries(json!(true))),
+        (LIBRARIES, 500, json!({})),
+    ] {
+        let ev = kind_event("one", "add");
+        assert!(verified(
+            verify(0, 1),
+            &[&ev],
+            vec![
+                (LIBRARIES, 200, libraries(json!(false))),
+                (lookup(ONE), 200, listed_sized(ONE, 1)),
+                (SCAN, 200, json!({})),
+                status,
+                (lookup(ONE), 200, listed_sized(ONE, 1)),
+            ]
+        )
+        .await
+        .is_empty());
+    }
+}
+
+#[tokio::test]
 async fn upgrade_batch_settles_each_event_independently() {
     let old = "/media/Show/old.mkv";
     let new = "/media/Show/new.mkv";

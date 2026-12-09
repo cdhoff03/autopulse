@@ -652,10 +652,13 @@ impl Plex {
         cache: &mut PathCache,
     ) -> anyhow::Result<Option<Vec<Metadata>>> {
         let matcher = item.expectation.matcher();
-        let items = self
+        // Unverifiable is never reconciled: an empty default would read as "removed".
+        let Some(items) = self
             .find_live_items(&item.libraries, &item.path, matcher, cache)
             .await?
-            .unwrap_or_default();
+        else {
+            return Ok(None);
+        };
 
         match item.expectation {
             Expectation::Absent => Ok(items.is_empty().then(Vec::new)),
@@ -683,7 +686,8 @@ impl Plex {
         mut pending: Vec<PendingVerification>,
         succeeded: &mut HashMap<String, bool>,
     ) {
-        let timeout = std::time::Duration::from_secs(self.verify.timeout);
+        // Capped so a misconfigured timeout cannot overflow the deadline arithmetic.
+        let timeout = std::time::Duration::from_secs(self.verify.timeout.min(3600));
         let interval = std::time::Duration::from_secs(self.verify.interval.max(1));
         let deadline = tokio::time::Instant::now() + timeout;
         // Bounds a slow final round so a large batch cannot stall the runner.
@@ -703,27 +707,36 @@ impl Plex {
         loop {
             let final_round = tokio::time::Instant::now() >= deadline;
 
-            let refreshing: HashSet<String> = match self.libraries().await {
+            // `None` when the status read failed: no scan can be counted this round.
+            let refreshing: Option<HashSet<String>> = match self.libraries().await {
                 Ok(libraries) => {
                     for library in &libraries {
                         let Some(before) = baseline.get(&library.key) else {
                             continue;
                         };
-                        if library.scanned_at > *before || library.refreshing == Some(true) {
+                        let scanned_later = library
+                            .scanned_at
+                            .zip(*before)
+                            .is_some_and(|(now, then)| now > then);
+                        if scanned_later || library.refreshing == Some(true) {
                             observed_updating.insert(library.key.clone());
                         }
                     }
-                    libraries
-                        .into_iter()
-                        .filter(|library| library.refreshing == Some(true))
-                        .map(|library| library.key)
-                        .collect()
+                    Some(
+                        libraries
+                            .into_iter()
+                            .filter(|library| library.refreshing == Some(true))
+                            .map(|library| library.key)
+                            .collect(),
+                    )
                 }
                 Err(e) => {
                     warn!("failed to get Plex library status while verifying: {e:#}");
-                    HashSet::new()
+                    None
                 }
             };
+            let is_refreshing =
+                |key: &str| refreshing.as_ref().is_some_and(|keys| keys.contains(key));
 
             let mut cache = PathCache::new();
             let mut still_pending = vec![];
@@ -736,16 +749,18 @@ impl Plex {
                         && item
                             .libraries
                             .iter()
-                            .any(|library| refreshing.contains(&library.key)))
+                            .any(|library| is_refreshing(&library.key)))
                 {
                     still_pending.push(item);
                     continue;
                 }
 
-                let scan_observed = item
-                    .libraries
-                    .iter()
-                    .any(|library| observed_updating.contains(&library.key));
+                // Only a finished scan counts: one seen starting (or still running on
+                // the final round) may not have re-read the file yet.
+                let scan_observed = refreshing.is_some()
+                    && item.libraries.iter().any(|library| {
+                        observed_updating.contains(&library.key) && !is_refreshing(&library.key)
+                    });
 
                 match self
                     .check_reconciled(&item, scan_observed, &mut cache)
