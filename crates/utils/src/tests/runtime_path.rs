@@ -117,4 +117,35 @@ mod tests {
         assert!(!windows_event.starts_with(RuntimePath::new("/MEDIA/Shows")));
         assert!(!unix_event.starts_with_ascii_case_insensitive(windows_library));
     }
+
+    #[test]
+    fn prefix_slices_the_original_rendering() {
+        let unix = RuntimePath::new("/media/tv/Show/Season 1/e.mkv");
+        assert_eq!(unix.prefix(4).unwrap().as_str(), "/media/tv/Show");
+        assert_eq!(unix.prefix(6).unwrap().as_str(), unix.as_str());
+        assert!(unix.prefix(7).is_none());
+        assert!(unix.prefix(0).is_none());
+        // The root component is not a slice of the source.
+        assert!(unix.prefix(1).is_none());
+        assert_eq!(
+            RuntimePath::new("/media/tv/Show/")
+                .prefix(4)
+                .unwrap()
+                .as_str(),
+            "/media/tv/Show"
+        );
+        assert_eq!(
+            RuntimePath::new("/media/./tv/Show")
+                .prefix(4)
+                .unwrap()
+                .as_str(),
+            "/media/./tv/Show"
+        );
+        assert!(RuntimePath::new("/media/tv/../x/e.mkv").prefix(4).is_none());
+
+        let unc = RuntimePath::new(r"\\server\media\TV\Show\e.mkv");
+        assert_eq!(unc.prefix(4).unwrap().as_str(), r"\\server\media\TV\Show");
+        let drive = RuntimePath::new(r"d:\tv shows\Show\e.mkv");
+        assert_eq!(drive.prefix(4).unwrap().as_str(), r"d:\tv shows\Show");
+    }
 }

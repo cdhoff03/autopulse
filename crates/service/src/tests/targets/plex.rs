@@ -977,9 +977,13 @@ async fn verified_remove_scans_the_show_folder_whose_parent_still_exists() {
 }
 
 #[tokio::test]
-async fn removes_without_verification_keep_the_parent_directory_scan() {
+async fn only_removes_widen_the_scan_with_or_without_verification() {
     let season_scan = "GET /plex/library/sections/1/refresh?path=%2Fmedia%2FShow%2FSeason+01";
-    for kind in ["remove", "unknown"] {
+    for (kind, scan) in [
+        ("remove", SCAN),
+        ("unknown", season_scan),
+        ("add", season_scan),
+    ] {
         let mut ev = kind_event("one", kind);
         ev.file_path = "/downloads/Show/Season 01/one.mkv".to_string();
         assert_eq!(
@@ -988,12 +992,13 @@ async fn removes_without_verification_keep_the_parent_directory_scan() {
                 &[&ev],
                 vec![
                     (LIBRARIES, 200, libraries(json!(false))),
-                    (season_scan, 200, json!({})),
+                    (scan, 200, json!({}))
                 ],
                 false,
             )
             .await,
-            vec!["one"]
+            vec!["one"],
+            "{kind}"
         );
     }
     // Verified adds keep scanning the file's own directory.
@@ -1015,4 +1020,44 @@ async fn removes_without_verification_keep_the_parent_directory_scan() {
         .await,
         vec!["one"]
     );
+}
+
+#[tokio::test]
+async fn sibling_removes_in_one_batch_share_the_show_folder_scan() {
+    let mut first = kind_event("one", "remove");
+    first.file_path = "/downloads/Show/Season 01/one.mkv".to_string();
+    let mut second = kind_event("two", "remove");
+    second.file_path = "/downloads/Show/Season 02/two.mkv".to_string();
+    let mut result = process_with_config(
+        json!({}),
+        &[&first, &second],
+        vec![
+            (LIBRARIES, 200, libraries(json!(false))),
+            (SCAN, 200, json!({})),
+        ],
+        false,
+    )
+    .await;
+    result.sort();
+    assert_eq!(result, vec!["one", "two"]);
+}
+
+#[tokio::test]
+async fn a_failed_remove_scan_is_retried_for_the_next_sibling() {
+    let mut first = kind_event("one", "remove");
+    first.file_path = "/downloads/Show/Season 01/one.mkv".to_string();
+    let mut second = kind_event("two", "remove");
+    second.file_path = "/downloads/Show/Season 02/two.mkv".to_string();
+    let result = process_with_config(
+        json!({}),
+        &[&first, &second],
+        vec![
+            (LIBRARIES, 200, libraries(json!(false))),
+            (SCAN, 500, json!({})),
+            (SCAN, 200, json!({})),
+        ],
+        false,
+    )
+    .await;
+    assert_eq!(result, vec!["two"]);
 }

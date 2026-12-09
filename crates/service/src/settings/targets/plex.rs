@@ -10,6 +10,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use tracing::{debug, error, trace, warn};
 
+/// Scans cover the event's directory (the file's parent). `remove` events instead
+/// scan the folder directly under the most specific matching library location (the
+/// show or movie folder), with or without `verify`: when the arr deleted that folder
+/// too, Plex fails a scan whose parent is missing ("Failed to create parent
+/// iterator") and never marks the media missing. Identical remove scans in one batch
+/// are sent once.
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Plex {
     /// URL to the Plex server
@@ -52,11 +58,7 @@ pub struct Plex {
 ///   or Plex must be seen updating or rescanning a library that was idle before the
 ///   scan (a scan already running then may have dropped ours);
 /// - a `remove` event succeeds once no live part remains at the path (or under the
-///   directory). Its scan covers the top-level folder under the library location
-///   (the show or movie folder) instead of the file's parent: when the arr also
-///   deleted that folder, a scan of a path whose parent is missing fails in Plex
-///   ("Failed to create parent iterator") and never marks the media missing.
-///   Plex must drop missing parts: keep its default "empty trash
+///   directory). Plex must drop missing parts: keep its default "empty trash
 ///   automatically after every scan" or set `empty_trash`;
 /// - unreconciled events fail so the runner retries them and re-issues the scan. Size
 ///   `opts.max_retries` for how long Plex may stay busy: the backoff doubles per retry
@@ -290,7 +292,8 @@ fn scan_directory(path: &str) -> &str {
 /// Remove scans target the top-level folder under the most specific matching
 /// library location, whose parent (the location) exists even when the arr
 /// deleted the whole show/movie folder. Paths at most one level below the
-/// location keep `scan_directory`.
+/// location keep `scan_directory` (a dotted folder such as `Mr. Robot` directly
+/// under the location reads as a file, so the location itself is scanned).
 fn remove_scan_directory<'a>(path: &'a str, library: &Library) -> &'a str {
     let event_path = RuntimePath::new(path);
     let root = library
@@ -843,22 +846,11 @@ impl Plex {
         client.put(url).perform().await.map(|_| ())
     }
 
-    async fn scan(
-        &self,
-        ev: &ScanEvent,
-        library: &Library,
-        widen_remove: bool,
-    ) -> anyhow::Result<()> {
+    async fn scan(&self, library: &Library, path: &str) -> anyhow::Result<()> {
         let client = self.get_client()?;
         let mut url =
             get_url(&self.url)?.join(&format!("library/sections/{}/refresh", library.key))?;
 
-        let ev_path = ev.get_path(&self.rewrite);
-        let path = if widen_remove {
-            remove_scan_directory(&ev_path, library)
-        } else {
-            scan_directory(&ev_path)
-        };
         url.query_pairs_mut().append_pair("path", path);
 
         client.get(url).perform().await.map(|_| ())
@@ -920,6 +912,8 @@ impl TargetProcess for Plex {
         let mut cleanups: HashMap<String, LibraryCleanup> = HashMap::new();
         let mut verifications: Vec<PendingVerification> = vec![];
         let mut prepare_cache = PathCache::new();
+        // Successful remove scans per (library key, path); siblings share one scan.
+        let mut scanned_removes: HashSet<(String, String)> = HashSet::new();
 
         for ev in evs {
             let succeeded_entry = succeeded.entry(ev.id.clone()).or_insert(true);
@@ -940,8 +934,7 @@ impl TargetProcess for Plex {
             } else {
                 None
             };
-            // Decided before preparation: an unverifiable remove still benefits.
-            let widen_remove = verify_expectation == Some(Expectation::Absent);
+            let is_remove = ev.event_kind == EventKind::Remove.to_string();
 
             if let Some(expectation) = verify_expectation {
                 match self
@@ -969,7 +962,22 @@ impl TargetProcess for Plex {
             for library in matched_libraries {
                 trace!("found library '{}' for {ev_path}", library.title);
 
-                let scan_result = self.scan(ev, &library, widen_remove).await;
+                let scan_result = if is_remove {
+                    let path = remove_scan_directory(&ev_path, &library);
+                    let scan_key = (library.key.clone(), path.to_string());
+                    if scanned_removes.contains(&scan_key) {
+                        trace!("already scanned '{path}' in this batch");
+                        Ok(())
+                    } else {
+                        let result = self.scan(&library, path).await;
+                        if result.is_ok() {
+                            scanned_removes.insert(scan_key);
+                        }
+                        result
+                    }
+                } else {
+                    self.scan(&library, scan_directory(&ev_path)).await
+                };
                 if self.empty_trash {
                     let cleanup =
                         cleanups
@@ -1231,6 +1239,9 @@ mod tests {
             ("/media/tv/Mr. Robot/Season 1", "/media/tv/Mr. Robot"),
             // One level below the location keeps the legacy directory.
             ("/media/tv/Show", "/media/tv/Show"),
+            ("/media/tv/Mr. Robot", "/media/tv"),
+            // `..` falls back instead of naming the wrong show folder.
+            ("/media/tv/Show/../Other/e.mkv", "/media/tv/Show/../Other"),
             ("/media/tv/file.mkv", "/media/tv"),
             ("/media/tv", "/media/tv"),
         ] {

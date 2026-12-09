@@ -117,9 +117,18 @@ impl<'a> RuntimePath<'a> {
     }
 
     /// The first `count` components, sliced from the original rendering. `None`
-    /// when the path is shorter or the slice cannot be taken from the source.
+    /// when the path is shorter, contains `..`, or the slice cannot be taken from
+    /// the source.
     pub fn prefix(&self, count: usize) -> Option<RuntimePath<'a>> {
         if count == 0 {
+            return None;
+        }
+        // With `..` anywhere, a lexical prefix may not be an ancestor of the path.
+        if self
+            .inner
+            .components()
+            .any(|component| component.is_parent())
+        {
             return None;
         }
         let last = self.inner.components().nth(count - 1)?;
