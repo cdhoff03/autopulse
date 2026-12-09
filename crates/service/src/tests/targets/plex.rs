@@ -950,3 +950,69 @@ async fn a_matching_library_without_item_listing_makes_the_path_unverifiable() {
     .await;
     assert_eq!(result, vec!["one"]);
 }
+
+#[tokio::test]
+async fn verified_remove_scans_the_show_folder_whose_parent_still_exists() {
+    // Sonarr deleted the last episode and the show folder with it. A scan of the
+    // season folder fails in Plex ("Failed to create parent iterator"), so the
+    // remove scans the top-level folder under the library location instead.
+    let episode = "/media/Show/Season 01/one.mkv";
+    let mut ev = kind_event("one", "remove");
+    ev.file_path = "/downloads/Show/Season 01/one.mkv".to_string();
+    assert_eq!(
+        verified(
+            verify(0, 1),
+            &[&ev],
+            vec![
+                (LIBRARIES, 200, libraries(json!(false))),
+                (lookup(episode), 200, listed(episode)),
+                (SCAN, 200, json!({})),
+                (LIBRARIES, 200, libraries(json!(false))),
+                (lookup(episode), 200, none_listed()),
+            ]
+        )
+        .await,
+        vec!["one"]
+    );
+}
+
+#[tokio::test]
+async fn removes_without_verification_keep_the_parent_directory_scan() {
+    let season_scan = "GET /plex/library/sections/1/refresh?path=%2Fmedia%2FShow%2FSeason+01";
+    for kind in ["remove", "unknown"] {
+        let mut ev = kind_event("one", kind);
+        ev.file_path = "/downloads/Show/Season 01/one.mkv".to_string();
+        assert_eq!(
+            process_with_config(
+                json!({}),
+                &[&ev],
+                vec![
+                    (LIBRARIES, 200, libraries(json!(false))),
+                    (season_scan, 200, json!({})),
+                ],
+                false,
+            )
+            .await,
+            vec!["one"]
+        );
+    }
+    // Verified adds keep scanning the file's own directory.
+    let episode = "/media/Show/Season 01/one.mkv";
+    let mut ev = kind_event("one", "add");
+    ev.file_path = "/downloads/Show/Season 01/one.mkv".to_string();
+    assert_eq!(
+        verified(
+            verify(0, 1),
+            &[&ev],
+            vec![
+                (LIBRARIES, 200, libraries(json!(false))),
+                (lookup(episode), 200, none_listed()),
+                (season_scan, 200, json!({})),
+                (LIBRARIES, 200, libraries(json!(false))),
+                (lookup(episode), 200, listed(episode)),
+            ]
+        )
+        .await,
+        vec!["one"]
+    );
+}

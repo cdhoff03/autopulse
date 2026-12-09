@@ -52,7 +52,11 @@ pub struct Plex {
 ///   or Plex must be seen updating or rescanning a library that was idle before the
 ///   scan (a scan already running then may have dropped ours);
 /// - a `remove` event succeeds once no live part remains at the path (or under the
-///   directory). Plex must drop missing parts: keep its default "empty trash
+///   directory). Its scan covers the top-level folder under the library location
+///   (the show or movie folder) instead of the file's parent: when the arr also
+///   deleted that folder, a scan of a path whose parent is missing fails in Plex
+///   ("Failed to create parent iterator") and never marks the media missing.
+///   Plex must drop missing parts: keep its default "empty trash
 ///   automatically after every scan" or set `empty_trash`;
 /// - unreconciled events fail so the runner retries them and re-issues the scan. Size
 ///   `opts.max_retries` for how long Plex may stay busy: the backoff doubles per retry
@@ -281,6 +285,28 @@ fn sorted_sizes<'a>(parts: impl Iterator<Item = &'a Part>) -> Vec<Option<i64>> {
 
 fn scan_directory(path: &str) -> &str {
     RuntimePath::new(path).parent_or_self().as_str()
+}
+
+/// Remove scans target the top-level folder under the most specific matching
+/// library location, whose parent (the location) exists even when the arr
+/// deleted the whole show/movie folder. Paths at most one level below the
+/// location keep `scan_directory`.
+fn remove_scan_directory<'a>(path: &'a str, library: &Library) -> &'a str {
+    let event_path = RuntimePath::new(path);
+    let root = library
+        .location
+        .iter()
+        .map(|location| RuntimePath::new(&location.path))
+        .filter(|location| event_path.starts_with(*location))
+        .map(|location| location.component_count())
+        .max();
+
+    match root {
+        Some(root) if event_path.component_count() > root + 1 => event_path
+            .prefix(root + 1)
+            .map_or_else(|| scan_directory(path), |top| top.as_str()),
+        _ => scan_directory(path),
+    }
 }
 
 impl Plex {
@@ -817,14 +843,23 @@ impl Plex {
         client.put(url).perform().await.map(|_| ())
     }
 
-    async fn scan(&self, ev: &ScanEvent, library: &Library) -> anyhow::Result<()> {
+    async fn scan(
+        &self,
+        ev: &ScanEvent,
+        library: &Library,
+        widen_remove: bool,
+    ) -> anyhow::Result<()> {
         let client = self.get_client()?;
         let mut url =
             get_url(&self.url)?.join(&format!("library/sections/{}/refresh", library.key))?;
 
         let ev_path = ev.get_path(&self.rewrite);
-        url.query_pairs_mut()
-            .append_pair("path", scan_directory(&ev_path));
+        let path = if widen_remove {
+            remove_scan_directory(&ev_path, library)
+        } else {
+            scan_directory(&ev_path)
+        };
+        url.query_pairs_mut().append_pair("path", path);
 
         client.get(url).perform().await.map(|_| ())
     }
@@ -905,6 +940,8 @@ impl TargetProcess for Plex {
             } else {
                 None
             };
+            // Decided before preparation: an unverifiable remove still benefits.
+            let widen_remove = verify_expectation == Some(Expectation::Absent);
 
             if let Some(expectation) = verify_expectation {
                 match self
@@ -932,7 +969,7 @@ impl TargetProcess for Plex {
             for library in matched_libraries {
                 trace!("found library '{}' for {ev_path}", library.title);
 
-                let scan_result = self.scan(ev, &library).await;
+                let scan_result = self.scan(ev, &library, widen_remove).await;
                 if self.empty_trash {
                     let cleanup =
                         cleanups
@@ -1166,6 +1203,58 @@ mod tests {
         assert_eq!(
             scan_directory(r"\\server\media\TV\Show\Season 1\S01E01.mkv"),
             r"\\server\media\TV\Show\Season 1"
+        );
+    }
+
+    fn library_at(locations: &[&str]) -> Library {
+        Library {
+            title: "TV".to_string(),
+            key: "1".to_string(),
+            refreshing: Some(false),
+            kind: Some("show".to_string()),
+            scanned_at: None,
+            location: locations
+                .iter()
+                .map(|path| Location {
+                    path: (*path).to_string(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn remove_scans_the_top_level_folder_under_the_library_location() {
+        let tv = library_at(&["/data", "/media/tv"]);
+        for (path, expected) in [
+            ("/media/tv/Show/Season 01/S01E01.mkv", "/media/tv/Show"),
+            ("/media/tv/Show/Season 01", "/media/tv/Show"),
+            ("/media/tv/Mr. Robot/Season 1", "/media/tv/Mr. Robot"),
+            // One level below the location keeps the legacy directory.
+            ("/media/tv/Show", "/media/tv/Show"),
+            ("/media/tv/file.mkv", "/media/tv"),
+            ("/media/tv", "/media/tv"),
+        ] {
+            assert_eq!(remove_scan_directory(path, &tv), expected, "{path}");
+        }
+        // Most specific location wins; trailing separators on locations are fine.
+        let nested = library_at(&["/media/", "/media/tv/"]);
+        assert_eq!(
+            remove_scan_directory("/media/tv/Show/Season 01/e.mkv", &nested),
+            "/media/tv/Show"
+        );
+    }
+
+    #[test]
+    fn windows_remove_scan_keeps_the_original_syntax() {
+        let unc = library_at(&[r"\\server\media\TV"]);
+        assert_eq!(
+            remove_scan_directory(r"\\server\media\TV\Show\Season 1\S01E01.mkv", &unc),
+            r"\\server\media\TV\Show"
+        );
+        let drive = library_at(&[r"D:\TV Shows"]);
+        assert_eq!(
+            remove_scan_directory(r"d:\tv shows\Breaking Bad\Season 1\e.mkv", &drive),
+            r"d:\tv shows\Breaking Bad"
         );
     }
 

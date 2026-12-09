@@ -116,6 +116,25 @@ impl<'a> RuntimePath<'a> {
         RuntimePath::new(source)
     }
 
+    /// The first `count` components, sliced from the original rendering. `None`
+    /// when the path is shorter or the slice cannot be taken from the source.
+    pub fn prefix(&self, count: usize) -> Option<RuntimePath<'a>> {
+        if count == 0 {
+            return None;
+        }
+        let last = self.inner.components().nth(count - 1)?;
+        let last = last.as_str();
+        let start = self.source.as_ptr() as usize;
+        let offset = (last.as_ptr() as usize).checked_sub(start)?;
+        let end = offset.checked_add(last.len())?;
+        let source = self.source.get(..end)?;
+        // Components that are not slices of `source` (e.g. a normalised root).
+        if last.is_empty() || !std::ptr::eq(self.source.get(offset..end)?, last) {
+            return None;
+        }
+        Some(RuntimePath::new(source))
+    }
+
     fn starts_with_mode(&self, base: RuntimePath<'_>, sensitivity: CaseSensitivity) -> bool {
         if self.flavor() != base.flavor() {
             return false;
