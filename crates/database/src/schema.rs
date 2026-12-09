@@ -6,6 +6,8 @@ diesel::table! {
         event_source -> Text,
         event_timestamp -> Timestamp,
         file_path -> Text,
+        event_kind -> Text,
+        intent_revision -> Integer,
         file_hash -> Nullable<Text>,
         process_status -> Text,
         found_status -> Text,

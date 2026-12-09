@@ -5,6 +5,26 @@ mod tests {
     };
 
     #[test]
+    fn unclassified_trigger_paths_keep_found_check_but_use_unknown_intent() {
+        let request = SportarrRequest::from_json(serde_json::json!({
+            "eventType": "Download",
+            "episodeFile": { "relativePath": "game.mkv" },
+            "series": { "path": "/Sports" }
+        }))
+        .unwrap();
+
+        assert_eq!(request.paths(), vec![("/Sports/game.mkv".into(), true)]);
+        assert_eq!(
+            request.paths_with_kind(),
+            vec![(
+                "/Sports/game.mkv".into(),
+                true,
+                autopulse_database::models::EventKind::Unknown,
+            )]
+        );
+    }
+
+    #[test]
     fn test_from_json_test() {
         let json = serde_json::json!({
             "eventType": "Test"

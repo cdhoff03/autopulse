@@ -35,6 +35,8 @@ fn event(id: &str) -> ScanEvent {
         event_source: "sonarr".to_string(),
         event_timestamp: now,
         file_path: format!("/downloads/Show/{id}.mkv"),
+        event_kind: "unknown".to_string(),
+        intent_revision: 0,
         file_hash: None,
         process_status: ProcessStatus::Pending.into(),
         found_status: FoundStatus::Found.into(),

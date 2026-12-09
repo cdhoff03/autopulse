@@ -3,6 +3,62 @@ mod tests {
     use crate::{settings::triggers::sonarr::SonarrRequest, settings::triggers::TriggerRequest};
 
     #[test]
+    fn intent_maps_sonarr_variants_without_changing_legacy_paths() {
+        use autopulse_database::models::EventKind;
+
+        let request = SonarrRequest::from_json(serde_json::json!({
+            "eventType": "Rename",
+            "series": { "path": "/TV/Show" },
+            "renamedEpisodeFiles": [{
+                "previousPath": "/TV/Show/old.mkv",
+                "relativePath": "new.mkv"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(
+            request.paths(),
+            vec![
+                ("/TV/Show/old.mkv".into(), false),
+                ("/TV/Show/new.mkv".into(), true),
+            ]
+        );
+        assert_eq!(
+            request.paths_with_kind(),
+            vec![
+                ("/TV/Show/old.mkv".into(), false, EventKind::Remove),
+                ("/TV/Show/new.mkv".into(), true, EventKind::Add),
+            ]
+        );
+
+        let unknown =
+            SonarrRequest::from_json(serde_json::json!({ "eventType": "OtherEvent" })).unwrap();
+        assert!(unknown.paths_with_kind().is_empty());
+    }
+
+    #[test]
+    fn same_name_sonarr_upgrade_keeps_add_and_other_removals() {
+        use autopulse_database::models::EventKind;
+
+        let upgrade = SonarrRequest::from_json(serde_json::json!({
+            "eventType": "Download",
+            "series": { "path": "/TV/Show" },
+            "episodeFile": { "relativePath": "S01E01.mkv" },
+            "deletedFiles": [
+                { "relativePath": "S01E01.mkv" },
+                { "relativePath": "S01E01.old.mkv" }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            upgrade.paths_with_kind(),
+            vec![
+                ("/TV/Show/S01E01.mkv".into(), true, EventKind::Add),
+                ("/TV/Show/S01E01.old.mkv".into(), false, EventKind::Remove),
+            ]
+        );
+    }
+
+    #[test]
     fn test_from_json_test() {
         let json = serde_json::json!({
             "eventType": "Test"

@@ -315,6 +315,9 @@ use {
     tdarr::{Tdarr, TdarrRequest},
 };
 
+/// Trigger path, whether to wait for it to be found, and its intent.
+pub type PathWithKind = (String, bool, autopulse_database::models::EventKind);
+
 pub trait TriggerRequest {
     fn from_json(json: serde_json::Value) -> anyhow::Result<Self>
     where
@@ -322,6 +325,35 @@ pub trait TriggerRequest {
 
     // where the bool represents whether to check found status
     fn paths(&self) -> Vec<(String, bool)>;
+
+    fn paths_with_kind(&self) -> Vec<PathWithKind> {
+        self.paths()
+            .into_iter()
+            .map(|(path, check_found)| {
+                (
+                    path,
+                    check_found,
+                    autopulse_database::models::EventKind::Unknown,
+                )
+            })
+            .collect()
+    }
+}
+
+/// Drops removals for paths the same payload also adds: a same-name upgrade
+/// reports the new file and the deleted old file at one path, and the file
+/// exists afterwards, so the add must not be replaced by the remove.
+pub(crate) fn add_dominates_remove(paths: Vec<PathWithKind>) -> Vec<PathWithKind> {
+    use autopulse_database::models::EventKind;
+    let added: std::collections::HashSet<String> = paths
+        .iter()
+        .filter(|(_, _, kind)| *kind == EventKind::Add)
+        .map(|(path, _, _)| path.clone())
+        .collect();
+    paths
+        .into_iter()
+        .filter(|(path, _, kind)| *kind != EventKind::Remove || !added.contains(path))
+        .collect()
 }
 
 pub trait TriggerConfig {
@@ -413,6 +445,25 @@ impl Trigger {
             }
         }?;
 
+        Ok((event_name, paths))
+    }
+
+    pub fn paths_with_kind(
+        &self,
+        body: serde_json::Value,
+    ) -> anyhow::Result<(String, Vec<PathWithKind>)> {
+        let event_name = body["eventType"].as_str().unwrap_or("unknown").to_string();
+        let paths = match self {
+            Self::Sonarr(_) => SonarrRequest::from_json(body)?.paths_with_kind(),
+            Self::Radarr(_) => RadarrRequest::from_json(body)?.paths_with_kind(),
+            Self::Sportarr(_) => SportarrRequest::from_json(body)?.paths_with_kind(),
+            Self::Tdarr(_) => TdarrRequest::from_json(body)?.paths_with_kind(),
+            Self::Lidarr(_) => LidarrRequest::from_json(body)?.paths_with_kind(),
+            Self::Readarr(_) => ReadarrRequest::from_json(body)?.paths_with_kind(),
+            Self::Manual(_) | Self::Notify(_) | Self::Autoscan(_) | Self::Bazarr(_) => {
+                return Err(anyhow::anyhow!("Manual trigger does not have paths"));
+            }
+        };
         Ok((event_name, paths))
     }
 

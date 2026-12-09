@@ -121,4 +121,42 @@ impl TriggerRequest for RadarrRequest {
             Self::Test | Self::Other => vec![],
         }
     }
+
+    fn paths_with_kind(&self) -> Vec<super::PathWithKind> {
+        use autopulse_database::models::EventKind;
+        let paths = match self {
+            Self::MovieFileDelete { movie, movie_file } => vec![(
+                join_path(&movie.folder_path, &movie_file.relative_path),
+                false,
+                EventKind::Remove,
+            )],
+            Self::MovieDelete { movie } => {
+                vec![(movie.folder_path.clone(), false, EventKind::Remove)]
+            }
+            Self::Rename { movie } => {
+                vec![(movie.folder_path.clone(), true, EventKind::Unknown)]
+            }
+            Self::Download {
+                movie,
+                movie_file,
+                deleted_files,
+            } => {
+                let mut paths = vec![(
+                    join_path(&movie.folder_path, &movie_file.relative_path),
+                    true,
+                    EventKind::Add,
+                )];
+                paths.extend(deleted_files.iter().map(|file| {
+                    (
+                        join_path(&movie.folder_path, &file.relative_path),
+                        false,
+                        EventKind::Remove,
+                    )
+                }));
+                paths
+            }
+            Self::Test | Self::Other => vec![],
+        };
+        super::add_dominates_remove(paths)
+    }
 }

@@ -71,6 +71,32 @@ impl FromStr for ProcessStatus {
     }
 }
 
+/// Intent carried by a scan event; unknown is deliberately non-destructive.
+#[derive(Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum EventKind {
+    Add,
+    Remove,
+    #[default]
+    Unknown,
+}
+
+impl Display for EventKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Add => "add",
+            Self::Remove => "remove",
+            Self::Unknown => "unknown",
+        })
+    }
+}
+
+impl From<EventKind> for String {
+    fn from(value: EventKind) -> Self {
+        value.to_string()
+    }
+}
+
 /// Represents a scan event.
 ///
 /// A scan event is created when a file is added by [Triggers](crate::service::triggers).
@@ -89,6 +115,11 @@ pub struct ScanEvent {
 
     /// The rewritten path of the file.
     pub file_path: String,
+    /// Trigger intent (add/remove/unknown).
+    pub event_kind: String,
+    /// Incremented when a queued row's `event_kind` is replaced, so target
+    /// results dispatched for an older intent cannot settle the newer one.
+    pub intent_revision: i32,
     /// Optional hash of the file.
     pub file_hash: Option<String>,
     /// The status of the scan event being processed.
@@ -151,6 +182,7 @@ pub struct NewScanEvent {
     pub event_source: String,
 
     pub file_path: String,
+    pub event_kind: String,
     pub file_hash: Option<String>,
 
     pub found_status: String,
@@ -163,6 +195,7 @@ impl Default for NewScanEvent {
             id: generate_uuid(),
             event_source: "unknown".to_string(),
             file_path: "unknown".to_string(),
+            event_kind: EventKind::Unknown.into(),
             file_hash: None,
             found_status: FoundStatus::NotFound.into(),
             can_process: chrono::Utc::now().naive_utc(),

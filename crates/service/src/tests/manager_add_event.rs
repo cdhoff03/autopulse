@@ -45,6 +45,28 @@ async fn dedupes_pending_event_across_triggers_with_same_path() {
 
 #[tokio::test]
 #[cfg(feature = "sqlite")]
+async fn dedupe_preserves_latest_event_kind_and_defaults_to_unknown() {
+    let m = fresh_manager("dedupe-event-kind");
+    let mut add = new_event("sonarr", "/media/replace.mkv", 10);
+    add.event_kind = "add".into();
+    let first = m.add_event(&add).await.unwrap();
+    assert_eq!(first.event_kind, "add");
+
+    let mut remove = new_event("sonarr", "/media/replace.mkv", 10);
+    remove.event_kind = "remove".into();
+    let latest = m.add_event(&remove).await.unwrap();
+    assert_eq!(latest.id, first.id);
+    assert_eq!(latest.event_kind, "remove");
+
+    let unknown = m
+        .add_event(&new_event("legacy", "/media/unknown.mkv", 10))
+        .await
+        .unwrap();
+    assert_eq!(unknown.event_kind, "unknown");
+}
+
+#[tokio::test]
+#[cfg(feature = "sqlite")]
 async fn dedupe_keeps_the_later_can_process_time() {
     let m = fresh_manager("dedupe-can-process");
     let first = m

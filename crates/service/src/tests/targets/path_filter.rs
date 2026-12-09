@@ -9,6 +9,8 @@ fn event(path: &str) -> ScanEvent {
         event_source: "trigger".to_string(),
         event_timestamp: now,
         file_path: path.to_string(),
+        event_kind: "unknown".to_string(),
+        intent_revision: 0,
         file_hash: None,
         process_status: ProcessStatus::Pending.into(),
         found_status: FoundStatus::Found.into(),

@@ -211,6 +211,7 @@ impl AnyConnection {
             scan_events
                 .find(&previous.id)
                 .filter(process_status.eq("pending"))
+                .filter(intent_revision.eq(previous.intent_revision))
                 .filter(found_status.eq(&previous.found_status))
                 .filter(
                     file_hash.eq(&previous.file_hash).or(file_hash
@@ -247,6 +248,9 @@ impl AnyConnection {
             scan_events
                 .find(&previous.id)
                 .filter(process_status.eq(&previous.process_status))
+                // An intent replacement (even add -> remove -> add) must be
+                // dispatched again rather than settled by the older result.
+                .filter(intent_revision.eq(previous.intent_revision))
                 .filter(process_status.eq_any(["pending", "retry"]))
                 .filter(failed_times.eq(previous.failed_times))
                 .filter(targets_hit.eq(&previous.targets_hit))
@@ -316,9 +320,11 @@ fn upsert_pending_pg(
 ) -> anyhow::Result<ScanEvent> {
     use crate::models::ProcessStatus;
     use crate::schema::scan_events::dsl::{
-        can_process, file_hash, file_path, process_status, updated_at,
+        can_process, event_kind, failed_times, file_hash, file_path, found_at, found_status,
+        intent_revision, next_retry_at, process_status, targets_hit, updated_at,
     };
     use diesel::dsl::case_when;
+    use diesel::sql_types::{Integer, Nullable, Text, Timestamp};
     use diesel::upsert::{excluded, DecoratableTarget};
     use diesel::ExpressionMethods;
 
@@ -326,19 +332,47 @@ fn upsert_pending_pg(
     // match at runtime, and the smoke test covers it.
     let pending: String = ProcessStatus::Pending.into();
     let retry: String = ProcessStatus::Retry.into();
+    // SET expressions read the pre-update row, so every column sees the old kind.
+    let intent_changed = || event_kind.ne(excluded(event_kind));
 
     diesel::insert_into(crate::schema::scan_events::table)
         .values(ev)
         .on_conflict(file_path)
-        .filter_target(process_status.eq_any([pending, retry]))
+        .filter_target(process_status.eq_any([pending.clone(), retry]))
         .do_update()
         .set((
             updated_at.eq(now),
+            event_kind.eq(excluded(event_kind)),
+            intent_revision.eq(
+                case_when::<_, _, Integer>(intent_changed(), intent_revision + 1)
+                    .otherwise(intent_revision),
+            ),
+            process_status
+                .eq(case_when::<_, _, Text>(intent_changed(), pending).otherwise(process_status)),
+            found_status.eq(
+                case_when::<_, _, Text>(intent_changed(), excluded(found_status))
+                    .otherwise(found_status),
+            ),
+            found_at.eq(case_when::<_, _, Nullable<Timestamp>>(
+                intent_changed(),
+                None::<chrono::NaiveDateTime>,
+            )
+            .otherwise(found_at)),
+            targets_hit.eq(case_when::<_, _, Text>(intent_changed(), "").otherwise(targets_hit)),
+            failed_times
+                .eq(case_when::<_, _, Integer>(intent_changed(), 0).otherwise(failed_times)),
+            next_retry_at.eq(case_when::<_, _, Nullable<Timestamp>>(
+                intent_changed(),
+                None::<chrono::NaiveDateTime>,
+            )
+            .otherwise(next_retry_at)),
             can_process.eq(
                 case_when(can_process.lt(excluded(can_process)), excluded(can_process))
                     .otherwise(can_process),
             ),
-            file_hash.eq(case_when(file_hash.is_null(), excluded(file_hash)).otherwise(file_hash)),
+            file_hash.eq(case_when(intent_changed(), excluded(file_hash))
+                .when(file_hash.is_null(), excluded(file_hash))
+                .otherwise(file_hash)),
         ))
         .returning(ScanEvent::as_returning())
         .get_result::<ScanEvent>(conn)
@@ -353,7 +387,8 @@ fn upsert_pending_sqlite(
 ) -> anyhow::Result<ScanEvent> {
     use crate::models::ProcessStatus;
     use crate::schema::scan_events::dsl::{
-        can_process, file_hash, file_path, process_status, scan_events, updated_at,
+        can_process, event_kind, failed_times, file_hash, file_path, found_at, found_status,
+        intent_revision, next_retry_at, process_status, scan_events, targets_hit, updated_at,
     };
     use diesel::{ExpressionMethods, QueryDsl};
     use diesel::{OptionalExtension, SelectableHelper};
@@ -372,6 +407,26 @@ fn upsert_pending_sqlite(
 
         if let Some(existing) = existing {
             let later_can_process = std::cmp::max(existing.can_process, ev.can_process);
+            if existing.event_kind != ev.event_kind {
+                // A new intent restarts delivery: earlier hits, failures and
+                // found checks belong to the replaced intent.
+                return diesel::update(&existing)
+                    .set((
+                        updated_at.eq(now),
+                        can_process.eq(later_can_process),
+                        event_kind.eq(&ev.event_kind),
+                        intent_revision.eq(existing.intent_revision + 1),
+                        process_status.eq(String::from(ProcessStatus::Pending)),
+                        found_status.eq(&ev.found_status),
+                        found_at.eq(None::<chrono::NaiveDateTime>),
+                        file_hash.eq(&ev.file_hash),
+                        targets_hit.eq(""),
+                        failed_times.eq(0),
+                        next_retry_at.eq(None::<chrono::NaiveDateTime>),
+                    ))
+                    .get_result::<ScanEvent>(conn)
+                    .map_err(Into::into);
+            }
             let file_hash_value = existing.file_hash.clone().or_else(|| ev.file_hash.clone());
             diesel::update(&existing)
                 .set((
@@ -446,6 +501,28 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::tempdir;
+
+    #[test]
+    #[cfg(feature = "sqlite")]
+    fn event_kind_migration_defaults_existing_and_new_rows_to_unknown() {
+        use crate::schema::scan_events::dsl::scan_events;
+        use diesel::{QueryDsl, RunQueryDsl, SelectableHelper};
+
+        let mut conn = AnyConnection::establish(":memory:").unwrap();
+        conn.migrate().unwrap();
+        diesel::sql_query("INSERT INTO scan_events (id, event_source, file_path) VALUES ('legacy', 'legacy', '/legacy')")
+            .execute(&mut conn)
+            .unwrap();
+        let legacy = scan_events
+            .find("legacy")
+            .select(ScanEvent::as_select())
+            .first::<ScanEvent>(&mut conn)
+            .unwrap();
+        assert_eq!(legacy.event_kind, "unknown");
+
+        let created = conn.insert_and_return(&NewScanEvent::default()).unwrap();
+        assert_eq!(created.event_kind, "unknown");
+    }
 
     #[test]
     #[cfg(feature = "sqlite")]

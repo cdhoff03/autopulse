@@ -131,6 +131,199 @@ async fn persistence_regressions(manager: PulseManager) {
         .unwrap();
 }
 
+fn intent_event(source: &str, path: &str, kind: &str, found: &str) -> NewScanEvent {
+    NewScanEvent {
+        event_source: source.into(),
+        file_path: path.into(),
+        event_kind: kind.into(),
+        found_status: found.into(),
+        can_process: chrono::Utc::now().naive_utc() - chrono::Duration::seconds(1),
+        ..Default::default()
+    }
+}
+
+async fn intent_replacement_regressions(manager: PulseManager) {
+    let path = format!("intent-{}", NewScanEvent::default().id);
+    let mut add = intent_event("sonarr", &path, "add", "not_found");
+    add.file_hash = Some("old-hash".into());
+    let first = manager.add_event(&add).await.unwrap();
+    assert_eq!(first.intent_revision, 0);
+
+    // Retry state earned by the add intent: partial hits, failures, backoff.
+    let first_id = first.id.clone();
+    let retry = manager
+        .database(move |conn| {
+            Ok(diesel::update(scan_events.find(first_id))
+                .set((
+                    process_status.eq("retry"),
+                    found_status.eq("found"),
+                    found_at.eq(Some(chrono::Utc::now().naive_utc())),
+                    targets_hit.eq("jellyfin"),
+                    failed_times.eq(4),
+                    next_retry_at.eq(Some(
+                        chrono::Utc::now().naive_utc() + chrono::Duration::seconds(600),
+                    )),
+                ))
+                .get_result::<autopulse_database::models::ScanEvent>(conn)?)
+        })
+        .await
+        .unwrap();
+
+    let removed = manager
+        .add_event(&intent_event("radarr", &path, "remove", "found"))
+        .await
+        .unwrap();
+    assert_eq!(removed.id, first.id, "replacement keeps the row id");
+    assert_eq!(
+        removed.event_source, "sonarr",
+        "replacement keeps the source"
+    );
+    assert_eq!(removed.event_kind, "remove");
+    assert_eq!(removed.intent_revision, 1);
+    assert_eq!(removed.process_status, "pending");
+    assert_eq!(removed.found_status, "found");
+    assert_eq!(removed.found_at, None);
+    assert_eq!(removed.file_hash, None);
+    assert_eq!(
+        removed.targets_hit, "",
+        "old-intent target hits must not skip targets"
+    );
+    assert_eq!(
+        removed.failed_times, 0,
+        "old-intent failures must not shorten retries"
+    );
+    assert_eq!(removed.next_retry_at, None);
+    let stale_retry = manager
+        .database(move |conn| {
+            let mut complete = retry.clone();
+            complete.process_status = "complete".into();
+            complete.next_retry_at = None;
+            complete.targets_hit = "jellyfin,plex".into();
+            conn.update_process(&retry, &complete)
+        })
+        .await
+        .unwrap();
+    assert!(
+        stale_retry.is_none(),
+        "retry result for the old intent is stale"
+    );
+
+    // Remove skipped the found check; a returning add must check again.
+    let re_added = manager
+        .add_event(&intent_event("sonarr", &path, "add", "not_found"))
+        .await
+        .unwrap();
+    assert_eq!(re_added.intent_revision, 2);
+    assert_eq!(re_added.found_status, "not_found");
+
+    // Same-kind arrivals keep upstream coalescing into in-flight work.
+    let in_flight = re_added.clone();
+    let mut same_kind = intent_event("sonarr", &path, "add", "found");
+    same_kind.can_process = chrono::Utc::now().naive_utc() + chrono::Duration::seconds(30);
+    let absorbed = manager.add_event(&same_kind).await.unwrap();
+    assert_eq!(absorbed.intent_revision, 2);
+    assert_eq!(absorbed.found_status, "not_found");
+    assert!(absorbed.can_process > in_flight.can_process);
+    let in_flight_result = in_flight.clone();
+    let absorbed_result = manager
+        .database(move |conn| {
+            let mut found = conn
+                .update_found(&in_flight_result, "found", chrono::Utc::now().naive_utc())?
+                .expect("same-kind arrival must not invalidate the found check");
+            let previous = found.clone();
+            found.process_status = "retry".into();
+            found.failed_times = 1;
+            found.targets_hit = "plex".into();
+            found.next_retry_at = Some(chrono::Utc::now().naive_utc());
+            conn.update_process(&previous, &found)
+        })
+        .await
+        .unwrap()
+        .expect("same-kind arrival must not invalidate the in-flight result");
+    assert_eq!(absorbed_result.process_status, "retry");
+
+    // ABA: add -> remove -> add while the add snapshot is dispatched.
+    let snapshot = absorbed_result;
+    manager
+        .add_event(&intent_event("sonarr", &path, "remove", "found"))
+        .await
+        .unwrap();
+    let aba = manager
+        .add_event(&intent_event("sonarr", &path, "add", "found"))
+        .await
+        .unwrap();
+    assert_eq!(aba.event_kind, snapshot.event_kind);
+    assert_eq!(aba.intent_revision, 4);
+    let stale_snapshot = snapshot.clone();
+    let (stale_found, stale_process) = manager
+        .database(move |conn| {
+            let mut complete = stale_snapshot.clone();
+            complete.process_status = "complete".into();
+            complete.targets_hit = "jellyfin,plex".into();
+            complete.next_retry_at = None;
+            Ok((
+                conn.update_found(&stale_snapshot, "found", chrono::Utc::now().naive_utc())?,
+                conn.update_process(&stale_snapshot, &complete)?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert!(stale_found.is_none());
+    assert!(
+        stale_process.is_none(),
+        "ABA replacement must be dispatched again"
+    );
+    let queued = manager.get_event(&aba.id).await.unwrap().unwrap();
+    assert_eq!(queued.process_status, "pending");
+    assert_eq!(queued.targets_hit, "");
+    assert_eq!(queued.failed_times, 0);
+
+    let fresh = queued.clone();
+    let delivered = manager
+        .database(move |conn| {
+            let mut complete = fresh.clone();
+            complete.process_status = "complete".into();
+            complete.targets_hit = "jellyfin,plex".into();
+            conn.update_process(&fresh, &complete)
+        })
+        .await
+        .unwrap()
+        .expect("current-intent result settles the row");
+    assert_eq!(delivered.process_status, "complete");
+
+    manager
+        .database(move |conn| {
+            diesel::delete(scan_events.filter(file_path.eq(path))).execute(conn)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[cfg(feature = "sqlite")]
+async fn sqlite_intent_replacement_regressions() {
+    intent_replacement_regressions(crate::tests::util::fresh_manager("intent-replacement")).await;
+}
+
+#[tokio::test]
+#[cfg(feature = "postgres")]
+#[ignore = "requires AUTOPULSE_TEST_POSTGRES_URL; run explicitly in PostgreSQL CI"]
+async fn postgres_intent_replacement_regressions() {
+    let url = std::env::var("AUTOPULSE_TEST_POSTGRES_URL")
+        .expect("PostgreSQL integration test requires AUTOPULSE_TEST_POSTGRES_URL");
+    let pool = autopulse_database::conn::get_pool(&url).unwrap();
+    autopulse_database::conn::get_conn(&pool)
+        .unwrap()
+        .migrate()
+        .unwrap();
+    intent_replacement_regressions(PulseManager::new(
+        crate::settings::Settings::default(),
+        pool,
+    ))
+    .await;
+}
+
 #[tokio::test]
 #[cfg(feature = "sqlite")]
 async fn sqlite_persistence_regressions() {

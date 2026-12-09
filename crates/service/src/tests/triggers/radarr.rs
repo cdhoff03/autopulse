@@ -3,6 +3,59 @@ mod tests {
     use crate::{settings::triggers::radarr::RadarrRequest, settings::triggers::TriggerRequest};
 
     #[test]
+    fn intent_maps_radarr_variants_and_keeps_directory_rename_unknown() {
+        use autopulse_database::models::EventKind;
+
+        let download = RadarrRequest::from_json(serde_json::json!({
+            "eventType": "Download",
+            "movieFile": { "relativePath": "new.mkv" },
+            "movie": { "folderPath": "/Movies/Film" },
+            "deletedFiles": [{ "relativePath": "old.mkv" }]
+        }))
+        .unwrap();
+        assert_eq!(
+            download.paths_with_kind(),
+            vec![
+                ("/Movies/Film/new.mkv".into(), true, EventKind::Add),
+                ("/Movies/Film/old.mkv".into(), false, EventKind::Remove),
+            ]
+        );
+
+        let rename = RadarrRequest::from_json(serde_json::json!({
+            "eventType": "Rename", "movie": { "folderPath": "/Movies/Film" }
+        }))
+        .unwrap();
+        assert_eq!(
+            rename.paths_with_kind(),
+            vec![("/Movies/Film".into(), true, EventKind::Unknown),]
+        );
+    }
+
+    #[test]
+    fn same_name_radarr_upgrade_keeps_add_and_legacy_paths() {
+        use autopulse_database::models::EventKind;
+
+        let upgrade = RadarrRequest::from_json(serde_json::json!({
+            "eventType": "Download",
+            "movieFile": { "relativePath": "Film.mkv" },
+            "movie": { "folderPath": "/Movies/Film" },
+            "deletedFiles": [{ "relativePath": "Film.mkv" }]
+        }))
+        .unwrap();
+        assert_eq!(
+            upgrade.paths_with_kind(),
+            vec![("/Movies/Film/Film.mkv".into(), true, EventKind::Add)]
+        );
+        assert_eq!(
+            upgrade.paths(),
+            vec![
+                ("/Movies/Film/Film.mkv".into(), true),
+                ("/Movies/Film/Film.mkv".into(), false),
+            ]
+        );
+    }
+
+    #[test]
     fn test_from_json_test() {
         let json = serde_json::json!({
             "eventType": "Test"

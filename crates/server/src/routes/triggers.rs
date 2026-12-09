@@ -50,7 +50,7 @@ pub async fn trigger_post(
         }
         _ => {
             let rewrite = trigger_settings.get_rewrite();
-            let (event_name, paths) = match trigger_settings.paths(body) {
+            let (event_name, paths) = match trigger_settings.paths_with_kind(body) {
                 Ok(v) => v,
                 Err(e) => {
                     error!("failed to decode request: {e}");
@@ -65,7 +65,7 @@ pub async fn trigger_post(
             let mut excluded_paths: Vec<String> = vec![];
 
             for path in &paths {
-                let (mut path, search) = path.clone();
+                let (mut path, search, event_kind) = path.clone();
 
                 if let Some(rewrite) = &rewrite {
                     path = rewrite.rewrite_path(path);
@@ -80,6 +80,7 @@ pub async fn trigger_post(
                 let new_scan_event = NewScanEvent {
                     event_source: trigger_name.clone(),
                     file_path: path.clone(),
+                    event_kind: event_kind.into(),
                     found_status: if !search {
                         FoundStatus::Found.into()
                     } else {

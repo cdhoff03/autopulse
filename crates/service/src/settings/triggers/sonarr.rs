@@ -153,4 +153,67 @@ impl TriggerRequest for SonarrRequest {
             Self::Test | Self::Other => vec![],
         }
     }
+
+    fn paths_with_kind(&self) -> Vec<super::PathWithKind> {
+        use autopulse_database::models::EventKind;
+        let paths = match self {
+            Self::EpisodeFileDelete {
+                episode_file,
+                series,
+            } => vec![(
+                join_path(&series.path, &episode_file.relative_path),
+                false,
+                EventKind::Remove,
+            )],
+            Self::SeriesDelete { series } => vec![(series.path.clone(), false, EventKind::Remove)],
+            Self::Rename {
+                series,
+                renamed_episode_files,
+            } => renamed_episode_files
+                .iter()
+                .flat_map(|file| {
+                    [
+                        (file.previous_path.clone(), false, EventKind::Remove),
+                        (
+                            join_path(&series.path, &file.relative_path),
+                            true,
+                            EventKind::Add,
+                        ),
+                    ]
+                })
+                .collect(),
+            Self::Download {
+                episode_file,
+                episode_files,
+                series,
+                deleted_files,
+            } => {
+                let mut paths = Vec::new();
+                if let Some(file) = episode_file {
+                    paths.push((
+                        join_path(&series.path, &file.relative_path),
+                        true,
+                        EventKind::Add,
+                    ));
+                }
+                paths.extend(episode_files.iter().map(|file| {
+                    (
+                        join_path(&series.path, &file.relative_path),
+                        true,
+                        EventKind::Add,
+                    )
+                }));
+                paths.extend(deleted_files.iter().map(|file| {
+                    (
+                        join_path(&series.path, &file.relative_path),
+                        false,
+                        EventKind::Remove,
+                    )
+                }));
+                paths
+            }
+            Self::Test | Self::Other => vec![],
+        };
+        super::add_dominates_remove(paths)
+    }
 }

@@ -43,6 +43,8 @@ impl Command {
 
         if let Some(path) = self.path.clone() {
             let output = tokio::process::Command::new(path.clone())
+                .env("FILE_PATH", &ev_path)
+                .env("AUTOPULSE_EVENT_KIND", &ev.event_kind)
                 .arg(&ev_path)
                 .output();
 
@@ -65,6 +67,7 @@ impl Command {
         if let Some(raw) = self.raw.clone() {
             let output = tokio::process::Command::new("sh")
                 .env("FILE_PATH", &ev_path)
+                .env("AUTOPULSE_EVENT_KIND", &ev.event_kind)
                 .arg("-c")
                 .arg(&raw)
                 .output();
@@ -118,6 +121,8 @@ mod tests {
             event_source: "manual".to_string(),
             event_timestamp: now,
             file_path: "/media/movie.mkv".to_string(),
+            event_kind: "unknown".to_string(),
+            intent_revision: 0,
             file_hash: None,
             process_status: "pending".to_string(),
             found_status: "found".to_string(),
@@ -130,6 +135,54 @@ mod tests {
             updated_at: now,
             can_process: now,
         }
+    }
+
+    #[tokio::test]
+    async fn raw_and_path_commands_receive_file_path_and_event_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("env.log");
+        let mut ev = scan_event();
+        ev.event_kind = "remove".to_string();
+
+        let raw = Command {
+            path: None,
+            timeout: None,
+            raw: Some(format!(
+                "printf 'raw %s %s\\n' \"$AUTOPULSE_EVENT_KIND\" \"$FILE_PATH\" >> '{}'",
+                out.display()
+            )),
+            rewrite: None,
+            filter: Default::default(),
+        };
+        raw.run(&ev).await.unwrap();
+
+        // `sh <event path>` runs the event path as the script (`$0`), so the
+        // test also works where temp dirs are noexec.
+        let script = dir.path().join("target.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf 'path %s %s %s\\n' \"$AUTOPULSE_EVENT_KIND\" \"$FILE_PATH\" \"$0\" >> '{}'\n",
+                out.display()
+            ),
+        )
+        .unwrap();
+        let path = Command {
+            path: Some("sh".to_string()),
+            timeout: None,
+            raw: None,
+            rewrite: None,
+            filter: Default::default(),
+        };
+        ev.event_kind = "unknown".to_string();
+        ev.file_path = script.display().to_string();
+        path.run(&ev).await.unwrap();
+
+        let script = script.display();
+        assert_eq!(
+            std::fs::read_to_string(&out).unwrap(),
+            format!("raw remove /media/movie.mkv\npath unknown {script} {script}\n")
+        );
     }
 
     #[tokio::test]

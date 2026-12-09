@@ -24,7 +24,6 @@
   </p>
 </div>
 
-
 ## About The Project
 
 autopulse is a web server that receives notifications from media organizers like Sonarr/Radarr/Lidarr/etc ([triggers](#terminology)) and updates the items in media servers like Plex/Jellyfin/Emby/etc ([targets](#terminology)). It is designed to be efficient, only updating the items that have changed, reducing the load on media servers.
@@ -32,6 +31,7 @@ autopulse is a web server that receives notifications from media organizers like
 ### Terminology
 
 We use the following terminology:
+
 - **Trigger**: A trigger is a specification for an endpoint that will be called when a file is ready to be processed
   - [Manual](#manual) (default: /triggers/manual)
     - Fileflows ([sub-flow](https://github.com/dan-online/autopulse/issues/5#issuecomment-2333917695))
@@ -251,6 +251,13 @@ targets:
     raw: "echo $FILE_PATH >> list.txt"
 ```
 
+Command raw scripts also receive `AUTOPULSE_EVENT_KIND` (`add`, `remove`, or
+`unknown`). Existing `FILE_PATH` remains unchanged. Treat `unknown` as unknown;
+never interpret it as `remove`. Existing or unclassified event sources default
+to `unknown`; only explicit Sonarr/Radarr events carry add/remove intent.
+A queued path whose intent changes is delivered again to every target with the
+new kind; a payload that both adds and removes one path (same-name upgrade)
+reports only `add`.
 
 #### Manual
 
@@ -261,7 +268,6 @@ $ curl -u 'admin:password' 'http://localhost:2875/triggers/manual?path=/path/to/
 # or
 $ curl -H 'Authorization: Basic <base_64_encoded_login>' 'http://localhost:2875/triggers/manual?path=/path/to/file&hash=1234567890'
 ```
-
 
 #### Configuration Template API
 
@@ -280,6 +286,7 @@ $ curl -u "admin:password" "http://localhost:2875/api/config-template?database=p
 ```
 
 **Query Parameters:**
+
 - `database`: Database type (`sqlite`, `postgres`)
 - `triggers`: Comma-separated trigger types (`manual`, `sonarr`, `radarr`, etc)
 - `targets`: Comma-separated target types (`plex`, `jellyfin`, `emby`, etc)
@@ -448,8 +455,6 @@ DanCodes - <dan@dancodes.online>
 
 Project Link: [https://github.com/dan-online/autopulse](https://github.com/dan-online/autopulse)
 
-[contributors-shield]: https://img.shields.io/github/contributors/dan-online/autopulse.svg?style=for-the-badge
-[contributors-url]: https://github.com/dan-online/autopulse/graphs/contributors
 [forks-shield]: https://img.shields.io/github/forks/dan-online/autopulse.svg?style=for-the-badge
 [forks-url]: https://github.com/dan-online/autopulse/network/members
 [stars-shield]: https://img.shields.io/github/stars/dan-online/autopulse.svg?style=for-the-badge

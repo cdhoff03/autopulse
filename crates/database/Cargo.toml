@@ -31,6 +31,7 @@ chrono = { workspace = true }
 diesel = { version = "2.3.6", default-features = false, features = [
     "r2d2",
     "chrono",
+    "32-column-tables",
 ] }
 diesel_migrations = { version = "2.3.0", default-features = false }
 

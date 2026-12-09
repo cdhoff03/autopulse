@@ -10,6 +10,8 @@ pub mod settings;
 mod tests {
     mod database;
     mod manager_add_event;
+    #[cfg(feature = "sqlite")]
+    mod runner_intent;
     mod targets;
     mod triggers;
     #[cfg(feature = "sqlite")]
