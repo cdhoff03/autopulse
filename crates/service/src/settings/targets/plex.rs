@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use tracing::{debug, error, trace, warn};
 
-/// Scans cover the event's directory (the file's parent). `remove` events instead
+/// Scans cover the event's directory (a path with an extension scans its parent,
+/// anything else scans itself). `remove` events instead
 /// scan the folder directly under the most specific matching library location (the
 /// show or movie folder), with or without `verify`: when the arr deleted that folder
 /// too, Plex fails a scan whose parent is missing ("Failed to create parent
@@ -962,8 +963,13 @@ impl TargetProcess for Plex {
             for library in matched_libraries {
                 trace!("found library '{}' for {ev_path}", library.title);
 
+                let scan_path = if is_remove {
+                    remove_scan_directory(&ev_path, &library)
+                } else {
+                    scan_directory(&ev_path)
+                };
                 let scan_result = if is_remove {
-                    let path = remove_scan_directory(&ev_path, &library);
+                    let path = scan_path;
                     let scan_key = (library.key.clone(), path.to_string());
                     if scanned_removes.contains(&scan_key) {
                         trace!("already scanned '{path}' in this batch");
@@ -976,7 +982,7 @@ impl TargetProcess for Plex {
                         result
                     }
                 } else {
-                    self.scan(&library, scan_directory(&ev_path)).await
+                    self.scan(&library, scan_path).await
                 };
                 if self.empty_trash {
                     let cleanup =
@@ -993,7 +999,7 @@ impl TargetProcess for Plex {
 
                 match scan_result {
                     Ok(()) => {
-                        debug!("scanned '{}'", ev_path);
+                        debug!("scanned '{scan_path}' for '{ev_path}'");
 
                         // Verified events refresh/analyze once Plex lists the part.
                         if verify_expectation.is_none() && (self.analyze || self.refresh) {
@@ -1025,7 +1031,7 @@ impl TargetProcess for Plex {
                         }
                     }
                     Err(e) => {
-                        error!("failed to scan file '{}': {}", ev_path, e);
+                        error!("failed to scan '{scan_path}' for '{ev_path}': {e}");
                         *succeeded_entry = false;
                     }
                 }
