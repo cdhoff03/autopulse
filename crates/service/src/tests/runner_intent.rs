@@ -132,3 +132,106 @@ async fn failed_add_retry_is_reset_when_intent_changes() {
     assert_eq!(row.failed_times, 0);
     assert_eq!(std::fs::read_to_string(&log).unwrap(), "add\nremove\n");
 }
+
+/// Plex stub whose TV library is busy refreshing and still lists the removed file.
+async fn busy_plex() -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = Vec::new();
+            loop {
+                let mut chunk = [0; 1024];
+                let count = stream.read(&mut chunk).await.unwrap();
+                if count == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&chunk[..count]);
+                if buffer.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let request = String::from_utf8_lossy(&buffer).to_string();
+            let target = request.split_whitespace().nth(1).unwrap_or("").to_string();
+            let body = if target.contains("/all?") {
+                serde_json::json!({"MediaContainer": {"Metadata": [{
+                    "key": "/library/metadata/5", "type": "episode",
+                    "Media": [{"Part": [{"key": "/library/parts/1/f.mkv",
+                        "file": "/media/Show/busy.mkv"}]}]}]}})
+            } else if target.contains("/refresh") {
+                serde_json::json!({})
+            } else {
+                serde_json::json!({"MediaContainer": {"Directory": [{
+                    "title": "TV", "key": "1", "type": "show", "refreshing": true,
+                    "scannedAt": 100, "Location": [{"path": "/media"}]}]}})
+            }
+            .to_string();
+            let _ = stream.write_all(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ).as_bytes()).await;
+        }
+    });
+    url
+}
+
+async fn plex_manager(scope: &str, busy_timeout: u64) -> PulseManager {
+    let url = unique_db_url(scope);
+    let mut settings = crate::settings::Settings::default();
+    settings.app.database_url = url.clone();
+    let plex: crate::settings::targets::plex::Plex = serde_json::from_value(serde_json::json!({
+        "url": busy_plex().await, "token": "t",
+        "verify": {"enabled": true, "timeout": 2, "interval": 1,
+            "busy_timeout": busy_timeout, "busy_interval": 120}
+    }))
+    .unwrap();
+    settings.targets.insert("plex".into(), Target::Plex(plex));
+    let pool = get_pool(&url).unwrap();
+    get_conn(&pool).unwrap().migrate().unwrap();
+    PulseManager::new(settings, pool)
+}
+
+#[tokio::test]
+async fn busy_plex_defers_without_spending_a_retry() {
+    let manager = plex_manager("runner-plex-defer", 3600).await;
+    let ev = manager
+        .add_event(&queued("/media/Show/busy.mkv", "remove"))
+        .await
+        .unwrap();
+    let before = chrono::Utc::now().naive_utc();
+
+    PulseRunner::new(&manager)
+        .update_process_status()
+        .await
+        .unwrap();
+
+    let row = manager.get_event(&ev.id).await.unwrap().unwrap();
+    assert_eq!(row.process_status, "retry");
+    assert_eq!(row.failed_times, 0, "deferral spends no retry");
+    assert_eq!(row.targets_hit, "");
+    let next = row.next_retry_at.expect("deferred row is scheduled");
+    assert!(
+        next >= before + chrono::Duration::seconds(110),
+        "uses busy_interval"
+    );
+}
+
+#[tokio::test]
+async fn busy_plex_counts_failures_when_deferral_is_off() {
+    let manager = plex_manager("runner-plex-nodefer", 0).await;
+    let ev = manager
+        .add_event(&queued("/media/Show/busy.mkv", "remove"))
+        .await
+        .unwrap();
+
+    PulseRunner::new(&manager)
+        .update_process_status()
+        .await
+        .unwrap();
+
+    let row = manager.get_event(&ev.id).await.unwrap().unwrap();
+    assert_eq!(row.process_status, "retry");
+    assert_eq!(row.failed_times, 1);
+}

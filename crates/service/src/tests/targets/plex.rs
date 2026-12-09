@@ -1,4 +1,4 @@
-use crate::settings::targets::{plex::Plex, TargetProcess};
+use crate::settings::targets::plex::{Plex, PlexOutcome};
 use autopulse_database::models::{FoundStatus, ProcessStatus, ScanEvent};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
@@ -78,6 +78,17 @@ async fn process_with_config(
     responses: Vec<(&'static str, u16, Value)>,
     allow_unused: bool,
 ) -> Vec<String> {
+    outcome_with_config(extra, events, responses, allow_unused)
+        .await
+        .succeeded
+}
+
+async fn outcome_with_config(
+    extra: Value,
+    events: &[&ScanEvent],
+    responses: Vec<(&'static str, u16, Value)>,
+    allow_unused: bool,
+) -> PlexOutcome {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/plex/", listener.local_addr().unwrap());
     let expected = responses
@@ -130,7 +141,7 @@ async fn process_with_config(
         config[key] = value.clone();
     }
     let plex: Plex = serde_json::from_value(config).unwrap();
-    let result = plex.process(events).await.unwrap();
+    let result = plex.process_outcome(events).await.unwrap();
     server.abort();
     let requests = requests.lock().unwrap();
     if allow_unused {
@@ -1081,5 +1092,172 @@ async fn deleting_a_dotted_series_folder_scans_only_that_folder() {
         )
         .await,
         vec!["one"]
+    );
+}
+
+/// Verification with deferral while a library is busy refreshing.
+fn busy_verify(timeout: u64, busy_timeout: u64) -> Value {
+    json!({"verify": {"enabled": true, "timeout": timeout, "interval": 1,
+        "busy_timeout": busy_timeout, "busy_interval": 60}})
+}
+
+async fn outcome(
+    extra: Value,
+    events: &[&ScanEvent],
+    responses: Vec<(&'static str, u16, Value)>,
+) -> (Vec<String>, Vec<String>) {
+    let result = outcome_with_config(extra, events, responses, false).await;
+    let (mut succeeded, mut deferred) = (result.succeeded, result.deferred);
+    succeeded.sort();
+    deferred.sort();
+    (succeeded, deferred)
+}
+
+#[tokio::test]
+async fn long_refresh_defers_without_waiting_for_the_timeout() {
+    // A full section refresh was already running before our scan (Plex ignores the
+    // targeted scan meanwhile). One check, then defer instead of waiting 30s and
+    // spending a retry.
+    let ev = kind_event("one", "remove");
+    let started = std::time::Instant::now();
+    assert_eq!(
+        outcome(
+            busy_verify(30, 3600),
+            &[&ev],
+            vec![
+                (LIBRARIES, 200, libraries(json!(true))),
+                (lookup(ONE), 200, listed(ONE)),
+                (SCAN, 200, json!({})),
+                (LIBRARIES, 200, libraries(json!(true))),
+                (lookup(ONE), 200, listed(ONE)),
+            ]
+        )
+        .await,
+        (vec![], vec!["one".to_string()])
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+}
+
+#[tokio::test]
+async fn long_refresh_still_succeeds_when_plex_already_reconciled() {
+    let ev = kind_event("one", "remove");
+    assert_eq!(
+        outcome(
+            busy_verify(30, 3600),
+            &[&ev],
+            vec![
+                (LIBRARIES, 200, libraries(json!(true))),
+                (lookup(ONE), 200, listed(ONE)),
+                (SCAN, 200, json!({})),
+                (LIBRARIES, 200, libraries(json!(true))),
+                (lookup(ONE), 200, none_listed()),
+            ]
+        )
+        .await,
+        (vec!["one".to_string()], vec![])
+    );
+}
+
+#[tokio::test]
+async fn library_still_refreshing_at_the_timeout_defers() {
+    // Idle before the scan, refreshing at the end of the attempt: not reconciled
+    // yet, but Plex is still working, so no retry is spent.
+    let ev = kind_event("one", "add");
+    assert_eq!(
+        outcome(
+            busy_verify(0, 3600),
+            &[&ev],
+            vec![
+                (LIBRARIES, 200, libraries(json!(false))),
+                (lookup(ONE), 200, none_listed()),
+                (SCAN, 200, json!({})),
+                (LIBRARIES, 200, libraries(json!(true))),
+                (lookup(ONE), 200, none_listed()),
+            ]
+        )
+        .await,
+        (vec![], vec!["one".to_string()])
+    );
+}
+
+#[tokio::test]
+async fn idle_library_that_dropped_the_scan_is_a_failure_not_a_deferral() {
+    let ev = kind_event("one", "add");
+    assert_eq!(
+        outcome(
+            busy_verify(0, 3600),
+            &[&ev],
+            vec![
+                (LIBRARIES, 200, libraries(json!(false))),
+                (lookup(ONE), 200, none_listed()),
+                (SCAN, 200, json!({})),
+                (LIBRARIES, 200, libraries(json!(false))),
+                (lookup(ONE), 200, none_listed()),
+            ]
+        )
+        .await,
+        (vec![], vec![])
+    );
+}
+
+#[tokio::test]
+async fn busy_library_fails_normally_without_busy_timeout_or_after_it() {
+    let fresh = kind_event("one", "remove");
+    let mut old = kind_event("one", "remove");
+    old.created_at -= chrono::Duration::hours(2);
+    for (extra, ev) in [(busy_verify(0, 0), &fresh), (busy_verify(0, 3600), &old)] {
+        assert_eq!(
+            outcome(
+                extra,
+                &[ev],
+                vec![
+                    (LIBRARIES, 200, libraries(json!(true))),
+                    (lookup(ONE), 200, listed(ONE)),
+                    (SCAN, 200, json!({})),
+                    (LIBRARIES, 200, libraries(json!(true))),
+                    (lookup(ONE), 200, listed(ONE)),
+                ]
+            )
+            .await,
+            (vec![], vec![])
+        );
+    }
+}
+
+#[tokio::test]
+async fn failed_scan_is_never_deferred() {
+    let ev = kind_event("one", "remove");
+    assert_eq!(
+        outcome(
+            busy_verify(30, 3600),
+            &[&ev],
+            vec![
+                (LIBRARIES, 200, libraries(json!(true))),
+                (lookup(ONE), 200, listed(ONE)),
+                (SCAN, 500, json!({})),
+            ]
+        )
+        .await,
+        (vec![], vec![])
+    );
+}
+
+#[tokio::test]
+async fn lookup_error_on_a_busy_library_is_never_deferred() {
+    let ev = kind_event("one", "remove");
+    assert_eq!(
+        outcome(
+            busy_verify(30, 3600),
+            &[&ev],
+            vec![
+                (LIBRARIES, 200, libraries(json!(true))),
+                (lookup(ONE), 200, listed(ONE)),
+                (SCAN, 200, json!({})),
+                (LIBRARIES, 200, libraries(json!(true))),
+                (lookup(ONE), 500, json!({})),
+            ]
+        )
+        .await,
+        (vec![], vec![])
     );
 }

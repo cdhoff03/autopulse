@@ -330,6 +330,33 @@ impl Target {
         let path = ev.get_path(self.rewrite());
         self.filter().allows(&path)
     }
+
+    /// Processes `evs` and reports events the target deferred (not succeeded, but
+    /// to be retried after `defer_for` without counting a failure). Only Plex defers.
+    pub async fn process_outcome(&self, evs: &[&ScanEvent]) -> anyhow::Result<ProcessOutcome> {
+        match self {
+            Self::Plex(t) => {
+                let outcome = t.process_outcome(evs).await?;
+                Ok(ProcessOutcome {
+                    succeeded: outcome.succeeded,
+                    deferred: outcome.deferred,
+                    defer_for: std::time::Duration::from_secs(t.busy_interval()),
+                })
+            }
+            _ => Ok(ProcessOutcome {
+                succeeded: self.process(evs).await?,
+                ..Default::default()
+            }),
+        }
+    }
+}
+
+/// Per-batch target result used by the runner.
+#[derive(Debug, Default)]
+pub struct ProcessOutcome {
+    pub succeeded: Vec<String>,
+    pub deferred: Vec<String>,
+    pub defer_for: std::time::Duration,
 }
 
 pub trait TargetProcess {

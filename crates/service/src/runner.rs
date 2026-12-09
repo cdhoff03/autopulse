@@ -1,5 +1,4 @@
 use crate::manager::PulseManager;
-use crate::settings::targets::TargetProcess;
 use crate::settings::webhooks::EventType;
 use autopulse_database::{
     diesel::{
@@ -272,6 +271,9 @@ impl<'a> PulseRunner<'a> {
     ) -> anyhow::Result<(Vec<ScanEvent>, Vec<ScanEvent>, Vec<ScanEvent>)> {
         let previous = evs.to_vec();
         let mut failed_ids = vec![];
+        // Events a target deferred (busy media server), with the longest requested delay.
+        let mut deferred_ids: std::collections::HashMap<String, std::time::Duration> =
+            std::collections::HashMap::new();
 
         let trigger_settings = &self.manager.settings.triggers;
 
@@ -292,7 +294,7 @@ impl<'a> PulseRunner<'a> {
             }
 
             let res = target
-                .process(
+                .process_outcome(
                     // TODO: Somehow clean this up
                     evs.iter()
                         .map(|x| &**x)
@@ -303,10 +305,13 @@ impl<'a> PulseRunner<'a> {
                 .await;
 
             match res {
-                Ok(s) => {
+                Ok(outcome) => {
                     for ev in evs {
-                        if s.contains(&ev.id) {
+                        if outcome.succeeded.contains(&ev.id) {
                             ev.add_target_hit(name);
+                        } else if outcome.deferred.contains(&ev.id) {
+                            let delay = deferred_ids.entry(ev.id.clone()).or_default();
+                            *delay = (*delay).max(outcome.defer_for);
                         } else {
                             failed_ids.push(ev.id.clone());
                         }
@@ -340,6 +345,14 @@ impl<'a> PulseRunner<'a> {
                     ev.process_status = ProcessStatus::Retry.into();
                     ev.next_retry_at = Some(next_retry);
                 }
+            } else if let Some(delay) = deferred_ids.get(&ev.id) {
+                // A busy target asked to wait: retry later without counting a failure.
+                ev.process_status = ProcessStatus::Retry.into();
+                ev.next_retry_at = Some(
+                    chrono::Utc::now().naive_utc()
+                        + chrono::Duration::from_std(*delay)
+                            .unwrap_or_else(|_| chrono::Duration::seconds(60)),
+                );
             } else {
                 ev.process_status = ProcessStatus::Complete.into();
                 ev.next_retry_at = None;
