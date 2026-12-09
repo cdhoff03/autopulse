@@ -3,7 +3,7 @@ use crate::settings::path_filter::PathFilter;
 use crate::settings::rewrite::Rewrite;
 use crate::settings::targets::TargetProcess;
 use anyhow::Context;
-use autopulse_database::models::ScanEvent;
+use autopulse_database::models::{EventKind, ScanEvent};
 use autopulse_utils::{get_url, RuntimePath};
 use reqwest::header;
 use serde::{Deserialize, Serialize};
@@ -34,6 +34,73 @@ pub struct Plex {
     /// HTTP request options
     #[serde(default)]
     pub request: Request,
+    /// Verify that Plex reconciled add/remove events after scanning (default: disabled)
+    #[serde(default)]
+    pub verify: Verify,
+}
+
+/// Post-scan verification for events with a known intent.
+///
+/// Plex answers `200` to a section refresh even when it queues, deduplicates or drops
+/// the request because the section is already updating. With verification enabled an
+/// `add` event only succeeds once Plex lists a part at the exact path, and a `remove`
+/// event only succeeds once no live part remains at the path (or under the directory).
+/// Unreconciled events fail so the runner retries them, re-issuing the scan.
+/// Events with an unknown intent keep the scan-only behaviour.
+///
+/// ```yml
+/// targets:
+///   my_plex:
+///     type: plex
+///     url: http://localhost:32400
+///     token: "<PLEX_TOKEN>"
+///     verify:
+///       enabled: true
+///       timeout: 30
+///       interval: 2
+/// ```
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct Verify {
+    /// Whether to verify add/remove events (default: false)
+    pub enabled: bool,
+    /// Maximum seconds to wait for Plex to reconcile within one attempt (default: 30)
+    pub timeout: u64,
+    /// Seconds between verification checks (default: 2)
+    pub interval: u64,
+}
+
+impl Default for Verify {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            timeout: 30,
+            interval: 2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Expectation {
+    Present,
+    Absent,
+}
+
+fn expectation(ev: &ScanEvent) -> Option<Expectation> {
+    if ev.event_kind == EventKind::Add.to_string() {
+        Some(Expectation::Present)
+    } else if ev.event_kind == EventKind::Remove.to_string() {
+        Some(Expectation::Absent)
+    } else {
+        None
+    }
+}
+
+struct PendingVerification {
+    id: String,
+    path: String,
+    expectation: Expectation,
+    libraries: Vec<String>,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -67,6 +134,9 @@ pub struct Metadata {
     pub media: Option<Vec<Media>>,
     #[serde(rename = "type")]
     pub t: String,
+    /// Set by Plex for items in the library trash (media no longer available).
+    #[serde(default)]
+    pub deleted_at: Option<i64>,
 }
 
 #[doc(hidden)]
@@ -242,7 +312,10 @@ impl Plex {
             .join(" "))
     }
 
-    async fn search_items(&self, _library: &Library, path: &str) -> anyhow::Result<Vec<Metadata>> {
+    /// Finds items with a part matching `path`. With `shrink` the search term is
+    /// shortened word by word until something matches; without it only the full
+    /// term is tried (cheap enough for polling).
+    async fn search_items(&self, path: &str, shrink: bool) -> anyhow::Result<Vec<Metadata>> {
         let client = self.get_client()?;
         // let mut url = get_url(&self.url)?.join(&format!("library/sections/{}/all", library.key))?;
 
@@ -323,7 +396,7 @@ impl Plex {
                 metadata.len()
             );
 
-            if results.is_empty() {
+            if results.is_empty() && shrink {
                 let mut search_parts = search_term.split_whitespace().collect::<Vec<_>>();
                 search_parts.pop();
                 search_term = search_parts.join(" ");
@@ -373,6 +446,160 @@ impl Plex {
         }
 
         Ok(parts)
+    }
+
+    /// Refreshes/analyzes items as configured. Returns false if any request failed.
+    async fn refresh_and_analyze(
+        &self,
+        items: Vec<Metadata>,
+        processed_items: &mut HashSet<String>,
+    ) -> bool {
+        let mut all_success = true;
+
+        for item in items {
+            if processed_items.contains(&item.key) {
+                debug!("already processed item '{}' earlier, skipping", item.key);
+                continue;
+            }
+
+            if self.refresh {
+                match self.refresh_item(&item.key).await {
+                    Ok(()) => debug!("refreshed metadata '{}'", item.key),
+                    Err(e) => {
+                        error!("failed to refresh metadata for '{}': {}", item.key, e);
+                        all_success = false;
+                    }
+                }
+            }
+
+            if self.analyze {
+                match self.analyze_item(&item.key).await {
+                    Ok(()) => debug!("analyzed metadata '{}'", item.key),
+                    Err(e) => {
+                        error!("failed to analyze metadata for '{}': {}", item.key, e);
+                        all_success = false;
+                    }
+                }
+            }
+
+            processed_items.insert(item.key);
+        }
+
+        all_success
+    }
+
+    /// Checks whether Plex reflects `expectation` for `path`. Returns the live
+    /// matching items when reconciled.
+    async fn check_reconciled(
+        &self,
+        path: &str,
+        expectation: Expectation,
+        final_check: bool,
+    ) -> anyhow::Result<Option<Vec<Metadata>>> {
+        let live = |items: Vec<Metadata>| -> Vec<Metadata> {
+            items
+                .into_iter()
+                .filter(|item| item.deleted_at.is_none())
+                .collect()
+        };
+
+        match expectation {
+            Expectation::Present => {
+                let items = live(self.search_items(path, final_check).await?);
+                Ok((!items.is_empty()).then_some(items))
+            }
+            Expectation::Absent => {
+                if !live(self.search_items(path, false).await?).is_empty() {
+                    return Ok(None);
+                }
+                // Absence under the exact title is not enough: confirm with the
+                // shrinking search so a renamed item cannot hide a stale part.
+                let items = live(self.search_items(path, true).await?);
+                Ok(items.is_empty().then(Vec::new))
+            }
+        }
+    }
+
+    async fn verify_events(
+        &self,
+        mut pending: Vec<PendingVerification>,
+        succeeded: &mut HashMap<String, bool>,
+    ) {
+        let timeout = std::time::Duration::from_secs(self.verify.timeout);
+        let interval = std::time::Duration::from_secs(self.verify.interval);
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut processed_items = HashSet::new();
+
+        while !pending.is_empty() {
+            let final_round = tokio::time::Instant::now() >= deadline;
+
+            // Skip searching libraries Plex still reports as updating; the result
+            // cannot have changed yet. The final round checks regardless.
+            let refreshing: HashSet<String> = if final_round {
+                HashSet::new()
+            } else {
+                match self.libraries().await {
+                    Ok(libraries) => libraries
+                        .into_iter()
+                        .filter(|library| library.refreshing == Some(true))
+                        .map(|library| library.key)
+                        .collect(),
+                    Err(e) => {
+                        warn!("failed to get Plex library status while verifying: {e:#}");
+                        HashSet::new()
+                    }
+                }
+            };
+
+            let mut still_pending = vec![];
+
+            for item in pending {
+                if item.libraries.iter().any(|key| refreshing.contains(key)) {
+                    still_pending.push(item);
+                    continue;
+                }
+
+                match self
+                    .check_reconciled(&item.path, item.expectation, final_round)
+                    .await
+                {
+                    Ok(Some(items)) => {
+                        debug!("verified {:?} for '{}'", item.expectation, item.path);
+
+                        if item.expectation == Expectation::Present
+                            && (self.refresh || self.analyze)
+                            && !self.refresh_and_analyze(items, &mut processed_items).await
+                        {
+                            succeeded.insert(item.id, false);
+                        }
+                    }
+                    Ok(None) => still_pending.push(item),
+                    Err(e) => {
+                        error!("failed to verify '{}' in Plex: {e:#}", item.path);
+                        succeeded.insert(item.id, false);
+                    }
+                }
+            }
+
+            pending = still_pending;
+
+            if final_round {
+                break;
+            }
+
+            if !pending.is_empty() {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                tokio::time::sleep(interval.min(remaining)).await;
+            }
+        }
+
+        for item in pending {
+            warn!(
+                "Plex has not reconciled {:?} for '{}' after {}s; will retry",
+                item.expectation, item.path, self.verify.timeout
+            );
+            succeeded.insert(item.id, false);
+        }
     }
 
     async fn refresh_item(&self, key: &str) -> anyhow::Result<()> {
@@ -455,6 +682,7 @@ impl TargetProcess for Plex {
 
         let mut succeeded: HashMap<String, bool> = HashMap::new();
         let mut cleanups: HashMap<String, LibraryCleanup> = HashMap::new();
+        let mut verifications: Vec<PendingVerification> = vec![];
 
         for ev in evs {
             let succeeded_entry = succeeded.entry(ev.id.clone()).or_insert(true);
@@ -468,6 +696,24 @@ impl TargetProcess for Plex {
                 *succeeded_entry = false;
 
                 continue;
+            }
+
+            let verify_expectation = if self.verify.enabled {
+                expectation(ev)
+            } else {
+                None
+            };
+
+            if let Some(expectation) = verify_expectation {
+                verifications.push(PendingVerification {
+                    id: ev.id.clone(),
+                    path: ev_path.clone(),
+                    expectation,
+                    libraries: matched_libraries
+                        .iter()
+                        .map(|library| library.key.clone())
+                        .collect(),
+                });
             }
 
             let mut processed_items = HashSet::new();
@@ -493,8 +739,9 @@ impl TargetProcess for Plex {
                     Ok(()) => {
                         debug!("scanned '{}'", ev_path);
 
-                        if self.analyze || self.refresh {
-                            match self.search_items(&library, &ev_path).await {
+                        // Verified events refresh/analyze once Plex lists the part.
+                        if verify_expectation.is_none() && (self.analyze || self.refresh) {
+                            match self.search_items(&ev_path, true).await {
                                 Ok(items) => {
                                     if items.is_empty() {
                                         trace!(
@@ -506,57 +753,10 @@ impl TargetProcess for Plex {
                                     } else {
                                         trace!("found items for file '{}'", ev_path);
 
-                                        let mut all_success = true;
-
-                                        for item in items {
-                                            let mut item_success = true;
-
-                                            if processed_items.contains(&item.key) {
-                                                debug!(
-                                                    "already processed item '{}' earlier, skipping",
-                                                    item.key
-                                                );
-                                                continue;
-                                            }
-
-                                            if self.refresh {
-                                                match self.refresh_item(&item.key).await {
-                                                    Ok(()) => {
-                                                        debug!("refreshed metadata '{}'", item.key);
-                                                    }
-                                                    Err(e) => {
-                                                        error!(
-                                                        "failed to refresh metadata for '{}': {}",
-                                                        item.key, e
-                                                    );
-                                                        item_success = false;
-                                                    }
-                                                }
-                                            }
-
-                                            if self.analyze {
-                                                match self.analyze_item(&item.key).await {
-                                                    Ok(()) => {
-                                                        debug!("analyzed metadata '{}'", item.key);
-                                                    }
-                                                    Err(e) => {
-                                                        error!(
-                                                        "failed to analyze metadata for '{}': {}",
-                                                        item.key, e
-                                                    );
-                                                        item_success = false;
-                                                    }
-                                                }
-                                            }
-
-                                            if !item_success {
-                                                all_success = false;
-                                            }
-
-                                            processed_items.insert(item.key);
-                                        }
-
-                                        if !all_success {
+                                        if !self
+                                            .refresh_and_analyze(items, &mut processed_items)
+                                            .await
+                                        {
                                             *succeeded_entry = false;
                                         }
                                     }
@@ -595,6 +795,12 @@ impl TargetProcess for Plex {
             }
         }
 
+        // Only verify events whose scan (and cleanup) succeeded; the rest already retry.
+        verifications.retain(|item| succeeded.get(&item.id).copied().unwrap_or(false));
+        if !verifications.is_empty() {
+            self.verify_events(verifications, &mut succeeded).await;
+        }
+
         Ok(succeeded
             .into_iter()
             .filter_map(|(k, v)| if v { Some(k) } else { None })
@@ -616,6 +822,7 @@ mod tests {
             rewrite: None,
             filter: PathFilter::default(),
             request: Request::default(),
+            verify: Verify::default(),
         }
     }
 
@@ -659,6 +866,7 @@ mod tests {
             rewrite: None,
             filter: PathFilter::default(),
             request: Request::default(),
+            verify: Verify::default(),
         };
 
         let libraries = [Library {

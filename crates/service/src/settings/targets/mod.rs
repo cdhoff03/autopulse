@@ -134,9 +134,13 @@ pub mod fileflows;
 ///     refresh: true
 ///     analyze: true
 ///     empty_trash: true
+///     # Fail (and retry) add/remove events until Plex reflects them
+///     verify:
+///       enabled: true
+///       timeout: 30
 /// ```
 ///
-/// See [`Plex`] for all options
+/// See [`Plex`] and [`plex::Verify`] for all options
 pub mod plex;
 /// Radarr - Radarr target
 ///

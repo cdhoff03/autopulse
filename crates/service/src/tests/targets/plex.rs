@@ -65,6 +65,19 @@ async fn process_with_optional_responses(
     responses: Vec<(&'static str, u16, Value)>,
     allow_unused: bool,
 ) -> Vec<String> {
+    let mut extra = json!({});
+    if let Some(enabled) = empty_trash {
+        extra["empty_trash"] = json!(enabled);
+    }
+    process_with_config(extra, events, responses, allow_unused).await
+}
+
+async fn process_with_config(
+    extra: Value,
+    events: &[&ScanEvent],
+    responses: Vec<(&'static str, u16, Value)>,
+    allow_unused: bool,
+) -> Vec<String> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/plex/", listener.local_addr().unwrap());
     let expected = responses
@@ -113,8 +126,8 @@ async fn process_with_optional_responses(
         "rewrite": {"from": "/downloads", "to": "/media"},
         "request": {"timeout": 1, "headers": {"X-Test": "custom"}}
     });
-    if let Some(enabled) = empty_trash {
-        config["empty_trash"] = json!(enabled);
+    for (key, value) in extra.as_object().unwrap() {
+        config[key] = value.clone();
     }
     let plex: Plex = serde_json::from_value(config).unwrap();
     let result = plex.process(events).await.unwrap();
@@ -336,6 +349,262 @@ async fn unmatched_path_does_not_empty_trash() {
         Some(true),
         &[&ev],
         vec![(LIBRARIES, 200, libraries(json!(false))),]
+    )
+    .await
+    .is_empty());
+}
+
+const SEARCH: &str = "GET /plex/library/search?includeCollections=1&includeExternalMedia=1&searchTypes=movies%2Cpeople%2Ctv&limit=100&query=Show";
+// Absolute Plex keys are joined onto the server root, dropping the URL base path.
+const ALL_LEAVES: &str = "GET /library/metadata/10/allLeaves";
+
+fn kind_event(id: &str, kind: &str) -> ScanEvent {
+    let mut ev = event(id);
+    ev.event_kind = kind.to_string();
+    ev
+}
+
+fn verify(timeout: u64, interval: u64) -> Value {
+    json!({"verify": {"enabled": true, "timeout": timeout, "interval": interval}})
+}
+
+fn movie(file: &str, deleted_at: Option<i64>) -> Value {
+    let mut metadata = json!({"key": "/library/metadata/5", "type": "movie",
+        "Media": [{"Part": [{"key": "/library/parts/1/file.mkv", "file": file}]}]});
+    if let Some(deleted_at) = deleted_at {
+        metadata["deletedAt"] = json!(deleted_at);
+    }
+    json!({"MediaContainer": {"SearchResult": [{"Metadata": metadata}]}})
+}
+
+fn no_results() -> Value {
+    json!({"MediaContainer": {"SearchResult": []}})
+}
+
+async fn verified(
+    extra: Value,
+    events: &[&ScanEvent],
+    responses: Vec<(&'static str, u16, Value)>,
+) -> Vec<String> {
+    let mut result = process_with_config(extra, events, responses, false).await;
+    result.sort();
+    result
+}
+
+#[tokio::test]
+async fn verified_add_succeeds_once_plex_lists_the_exact_part() {
+    let ev = kind_event("one", "add");
+    assert_eq!(
+        verified(
+            verify(5, 0),
+            &[&ev],
+            vec![
+                (LIBRARIES, 200, libraries(json!(false))),
+                (SCAN, 200, json!({})),
+                (LIBRARIES, 200, libraries(json!(false))),
+                (SEARCH, 200, no_results()),
+                (LIBRARIES, 200, libraries(json!(false))),
+                (SEARCH, 200, movie("/media/Show/one.mkv", None)),
+            ]
+        )
+        .await,
+        vec!["one"]
+    );
+}
+
+#[tokio::test]
+async fn dropped_scan_leaves_verified_add_retryable() {
+    // Plex answered 200 to the refresh but never added the file.
+    let ev = kind_event("one", "add");
+    assert!(verified(
+        verify(0, 0),
+        &[&ev],
+        vec![
+            (LIBRARIES, 200, libraries(json!(false))),
+            (SCAN, 200, json!({})),
+            (SEARCH, 200, movie("/media/Show/one-old.mkv", None)),
+        ]
+    )
+    .await
+    .is_empty());
+}
+
+#[tokio::test]
+async fn does_not_search_while_the_section_is_still_updating() {
+    let ev = kind_event("one", "add");
+    assert_eq!(
+        verified(
+            verify(1, 1),
+            &[&ev],
+            vec![
+                (LIBRARIES, 200, libraries(json!(false))),
+                (SCAN, 200, json!({})),
+                (LIBRARIES, 200, libraries(json!(true))),
+                // Final round checks regardless of the section status.
+                (SEARCH, 200, movie("/media/Show/one.mkv", None)),
+            ]
+        )
+        .await,
+        vec!["one"]
+    );
+}
+
+#[tokio::test]
+async fn verified_remove_fails_while_plex_still_lists_the_old_part() {
+    let ev = kind_event("one", "remove");
+    assert!(verified(
+        verify(0, 0),
+        &[&ev],
+        vec![
+            (LIBRARIES, 200, libraries(json!(false))),
+            (SCAN, 200, json!({})),
+            (SEARCH, 200, movie("/media/Show/one.mkv", None)),
+        ]
+    )
+    .await
+    .is_empty());
+}
+
+#[tokio::test]
+async fn verified_remove_succeeds_when_no_live_part_remains() {
+    for body in [
+        no_results(),
+        movie("/media/Show/one.mkv", Some(1_796_000_000)),
+    ] {
+        let ev = kind_event("one", "remove");
+        assert_eq!(
+            verified(
+                verify(0, 0),
+                &[&ev],
+                vec![
+                    (LIBRARIES, 200, libraries(json!(false))),
+                    (SCAN, 200, json!({})),
+                    (SEARCH, 200, body.clone()),
+                    (SEARCH, 200, body),
+                ]
+            )
+            .await,
+            vec!["one"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn verified_remove_checks_show_episodes() {
+    let ev = kind_event("one", "remove");
+    let show = json!({"MediaContainer": {"SearchResult": [{"Metadata":
+        {"key": "/library/metadata/10/children", "type": "show"}}]}});
+    let episodes = json!({"MediaContainer": {"Metadata": [{"key": "/library/metadata/11",
+        "type": "episode",
+        "Media": [{"Part": [{"key": "/library/parts/2/file.mkv", "file": "/media/Show/one.mkv"}]}]}]}});
+    assert!(verified(
+        verify(0, 0),
+        &[&ev],
+        vec![
+            (LIBRARIES, 200, libraries(json!(false))),
+            (SCAN, 200, json!({})),
+            (SEARCH, 200, show),
+            (ALL_LEAVES, 200, episodes),
+        ]
+    )
+    .await
+    .is_empty());
+}
+
+#[tokio::test]
+async fn upgrade_batch_settles_each_event_independently() {
+    let removed = kind_event("old", "remove");
+    let added = kind_event("new", "add");
+    let old_scan = "GET /plex/library/sections/1/refresh?path=%2Fmedia%2FShow";
+    assert_eq!(
+        verified(
+            verify(0, 0),
+            &[&removed, &added],
+            vec![
+                (LIBRARIES, 200, libraries(json!(false))),
+                (old_scan, 200, json!({})),
+                (SCAN, 200, json!({})),
+                // Plex replaced the part: old path gone, new path listed.
+                (SEARCH, 200, movie("/media/Show/new.mkv", None)),
+                (SEARCH, 200, movie("/media/Show/new.mkv", None)),
+                (SEARCH, 200, movie("/media/Show/old.mkv", None)),
+            ]
+        )
+        .await,
+        vec!["old"]
+    );
+}
+
+#[tokio::test]
+async fn verified_add_refreshes_the_item_after_verification() {
+    let ev = kind_event("one", "add");
+    let mut extra = verify(0, 0);
+    extra["refresh"] = json!(true);
+    assert_eq!(
+        verified(
+            extra,
+            &[&ev],
+            vec![
+                (LIBRARIES, 200, libraries(json!(false))),
+                (SCAN, 200, json!({})),
+                (SEARCH, 200, movie("/media/Show/one.mkv", None)),
+                ("PUT /library/metadata/5/refresh", 200, json!({})),
+            ]
+        )
+        .await,
+        vec!["one"]
+    );
+}
+
+#[tokio::test]
+async fn unknown_intent_and_disabled_verification_stay_scan_only() {
+    for (extra, kind) in [
+        (verify(0, 0), "unknown"),
+        (json!({}), "add"),
+        (json!({}), "remove"),
+    ] {
+        let ev = kind_event("one", kind);
+        assert_eq!(
+            verified(
+                extra,
+                &[&ev],
+                vec![
+                    (LIBRARIES, 200, libraries(json!(false))),
+                    (SCAN, 200, json!({})),
+                ]
+            )
+            .await,
+            vec!["one"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn failed_scan_is_not_verified() {
+    let ev = kind_event("one", "add");
+    assert!(verified(
+        verify(0, 0),
+        &[&ev],
+        vec![
+            (LIBRARIES, 200, libraries(json!(false))),
+            (SCAN, 500, json!({})),
+        ]
+    )
+    .await
+    .is_empty());
+}
+
+#[tokio::test]
+async fn search_error_fails_verification() {
+    let ev = kind_event("one", "add");
+    assert!(verified(
+        verify(0, 0),
+        &[&ev],
+        vec![
+            (LIBRARIES, 200, libraries(json!(false))),
+            (SCAN, 200, json!({})),
+            (SEARCH, 500, json!({})),
+        ]
     )
     .await
     .is_empty());
