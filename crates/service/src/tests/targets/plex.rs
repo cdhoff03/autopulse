@@ -1061,3 +1061,25 @@ async fn a_failed_remove_scan_is_retried_for_the_next_sibling() {
     .await;
     assert_eq!(result, vec!["two"]);
 }
+
+#[tokio::test]
+async fn deleting_a_dotted_series_folder_scans_only_that_folder() {
+    // SeriesDelete sends the bare series folder; `Mr. Robot` must not read as a
+    // file and trigger a scan of the whole library location.
+    let scan = "GET /plex/library/sections/1/refresh?path=%2Fmedia%2FMr.+Robot";
+    let mut ev = kind_event("one", "remove");
+    ev.file_path = "/downloads/Mr. Robot".to_string();
+    assert_eq!(
+        process_with_config(
+            json!({}),
+            &[&ev],
+            vec![
+                (LIBRARIES, 200, libraries(json!(false))),
+                (scan, 200, json!({}))
+            ],
+            false,
+        )
+        .await,
+        vec!["one"]
+    );
+}
