@@ -1261,3 +1261,70 @@ async fn lookup_error_on_a_busy_library_is_never_deferred() {
         (vec![], vec![])
     );
 }
+
+#[tokio::test]
+async fn busy_library_defers_trash_cleanup_instead_of_waiting_for_the_refresh() {
+    // empty_trash would otherwise poll the busy section for 300s and then fail.
+    let ev = kind_event("one", "remove");
+    let mut extra = busy_verify(30, 3600);
+    extra["empty_trash"] = json!(true);
+    let started = std::time::Instant::now();
+    assert_eq!(
+        outcome(
+            extra,
+            &[&ev],
+            vec![
+                (LIBRARIES, 200, libraries(json!(true))),
+                (lookup(ONE), 200, listed(ONE)),
+                (SCAN, 200, json!({})),
+            ]
+        )
+        .await,
+        (vec![], vec!["one".to_string()])
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn long_refresh_defers_an_unreconciled_add() {
+    let ev = kind_event("one", "add");
+    assert_eq!(
+        outcome(
+            busy_verify(30, 3600),
+            &[&ev],
+            vec![
+                (LIBRARIES, 200, libraries(json!(true))),
+                (lookup(ONE), 200, none_listed()),
+                (SCAN, 200, json!({})),
+                (LIBRARIES, 200, libraries(json!(true))),
+                (lookup(ONE), 200, none_listed()),
+            ]
+        )
+        .await,
+        (vec![], vec!["one".to_string()])
+    );
+}
+
+#[tokio::test]
+async fn long_refresh_defers_only_the_unreconciled_events_of_a_batch() {
+    const TWO: &str = "/media/Show/two.mkv";
+    let one = kind_event("one", "remove");
+    let two = kind_event("two", "remove");
+    assert_eq!(
+        outcome(
+            busy_verify(30, 3600),
+            &[&one, &two],
+            vec![
+                (LIBRARIES, 200, libraries(json!(true))),
+                (lookup(ONE), 200, listed(ONE)),
+                (SCAN, 200, json!({})),
+                (lookup(TWO), 200, listed(TWO)),
+                (LIBRARIES, 200, libraries(json!(true))),
+                (lookup(ONE), 200, none_listed()),
+                (lookup(TWO), 200, listed(TWO)),
+            ]
+        )
+        .await,
+        (vec!["one".to_string()], vec!["two".to_string()])
+    );
+}

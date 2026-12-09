@@ -231,6 +231,10 @@ struct LibraryCleanup {
     scanned_at: Option<u64>,
     event_ids: HashSet<String>,
     scan_failed: bool,
+    /// Library was already refreshing before our scans.
+    busy: bool,
+    /// Every event is verified and may be deferred while the library is busy.
+    all_deferrable: bool,
 }
 
 #[doc(hidden)]
@@ -1012,7 +1016,7 @@ impl TargetProcess for Plex {
 impl Plex {
     /// Seconds before a deferred event is retried.
     pub fn busy_interval(&self) -> u64 {
-        self.verify.busy_interval.max(1)
+        self.verify.busy_interval.clamp(1, 86_400)
     }
 
     /// Processes `evs`, also reporting events deferred because a library was busy.
@@ -1105,9 +1109,12 @@ impl Plex {
                                 scanned_at: library.scanned_at,
                                 event_ids: HashSet::new(),
                                 scan_failed: false,
+                                busy: library.refreshing == Some(true),
+                                all_deferrable: true,
                             });
                     cleanup.event_ids.insert(ev.id.clone());
                     cleanup.scan_failed |= scan_result.is_err();
+                    cleanup.all_deferrable &= verify_expectation.is_some() && self.can_defer(ev);
                 }
 
                 match scan_result {
@@ -1151,9 +1158,30 @@ impl Plex {
             }
         }
 
+        let mut deferred = HashSet::new();
+        // Real failures so far (scan, lookup, refresh) and cleanup errors are never
+        // deferred, even if another library of the same event is busy.
+        let mut hard_failed: HashSet<String> = succeeded
+            .iter()
+            .filter(|(_, ok)| !**ok)
+            .map(|(id, _)| id.clone())
+            .collect();
         for (key, cleanup) in cleanups {
             let result = if cleanup.scan_failed {
                 Err(anyhow::anyhow!("a scan failed for this library"))
+            } else if cleanup.busy && cleanup.all_deferrable {
+                // Waiting out a long refresh would block the runner for minutes and
+                // fail events that can be deferred instead. Defer them so the trash
+                // is emptied once the library is idle.
+                warn!(
+                    "Plex library '{key}' is busy refreshing; deferring {} event(s) and their trash cleanup without spending a retry",
+                    cleanup.event_ids.len()
+                );
+                for id in cleanup.event_ids {
+                    succeeded.insert(id.clone(), false);
+                    deferred.insert(id);
+                }
+                continue;
             } else {
                 self.empty_library_trash(&key, cleanup.scanned_at).await
             };
@@ -1164,7 +1192,8 @@ impl Plex {
                 Err(e) => {
                     error!("failed to empty trash for library '{key}': {e:#}");
                     for id in cleanup.event_ids {
-                        succeeded.insert(id, false);
+                        succeeded.insert(id.clone(), false);
+                        hard_failed.insert(id);
                     }
                 }
             }
@@ -1172,7 +1201,6 @@ impl Plex {
 
         // Only verify events whose scan (and cleanup) succeeded; the rest already retry.
         verifications.retain(|item| succeeded.get(&item.id).copied().unwrap_or(false));
-        let mut deferred = HashSet::new();
         if !verifications.is_empty() {
             self.verify_events(verifications, &mut succeeded, &mut deferred)
                 .await;
@@ -1187,7 +1215,7 @@ impl Plex {
             // Only events whose sole failure was the busy library.
             deferred: deferred
                 .into_iter()
-                .filter(|id| succeeded.get(id) == Some(&false))
+                .filter(|id| succeeded.get(id) == Some(&false) && !hard_failed.contains(id))
                 .collect(),
         })
     }

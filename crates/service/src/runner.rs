@@ -348,10 +348,12 @@ impl<'a> PulseRunner<'a> {
             } else if let Some(delay) = deferred_ids.get(&ev.id) {
                 // A busy target asked to wait: retry later without counting a failure.
                 ev.process_status = ProcessStatus::Retry.into();
+                let now = chrono::Utc::now().naive_utc();
                 ev.next_retry_at = Some(
-                    chrono::Utc::now().naive_utc()
-                        + chrono::Duration::from_std(*delay)
-                            .unwrap_or_else(|_| chrono::Duration::seconds(60)),
+                    chrono::Duration::from_std(*delay)
+                        .ok()
+                        .and_then(|delay| now.checked_add_signed(delay))
+                        .unwrap_or(now + chrono::Duration::seconds(60)),
                 );
             } else {
                 ev.process_status = ProcessStatus::Complete.into();
