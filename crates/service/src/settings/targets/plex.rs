@@ -44,16 +44,19 @@ pub struct Plex {
 /// Plex answers `200` to a section refresh even when it queues, deduplicates or drops
 /// the request because the section is already updating. With verification enabled:
 ///
+/// - Plex is asked which items list the path with the section `file` filter, so the
+///   check does not depend on titles or search ranking (movie and show libraries;
+///   other library types keep the scan-only behaviour);
 /// - an `add` event succeeds once Plex lists a live part at the exact path. If a part
 ///   was already listed there before the scan (same-path upgrade), its size must change
-///   or Plex must be seen updating the library first;
-/// - a `remove` event records the Plex items listing the path (or anything under the
-///   directory) before the scan and succeeds once none of them still does, checked by
-///   item key so a title search miss cannot pass it. Plex must drop missing parts: keep
-///   its default "empty trash automatically after every scan" or set `empty_trash`.
-///   If Plex lists nothing for the path before the scan there is nothing to verify;
+///   or Plex must be seen updating or rescanning the library first;
+/// - a `remove` event succeeds once no live part remains at the path (or under the
+///   directory). Plex must drop missing parts: keep its default "empty trash
+///   automatically after every scan" or set `empty_trash`;
 /// - unreconciled events fail so the runner retries them and re-issues the scan. Size
-///   `opts.max_retries` for how long Plex may stay busy (the backoff doubles per retry);
+///   `opts.max_retries` for how long Plex may stay busy: the backoff doubles per retry
+///   (4s, 8s, ...), so the default 5 covers about 5 minutes and 10 about 35 minutes.
+///   Each attempt blocks the runner for up to `timeout` plus a bounded final round;
 /// - events with an unknown intent keep the scan-only behaviour.
 ///
 /// Verified add events run `refresh`/`analyze` only after Plex lists the part; verified
@@ -111,15 +114,23 @@ struct PendingVerification {
     id: String,
     path: String,
     expectation: Expectation,
-    libraries: Vec<String>,
-    /// Remove: keys of live items that listed the path before the scan.
-    stale_keys: Vec<String>,
+    libraries: Vec<Library>,
     /// Add: sizes of parts already listed at the path before the scan.
     previous_sizes: Option<Vec<Option<i64>>>,
 }
 
-/// Search candidates (items with media and episodes of matched shows) per term.
-type SearchCache = HashMap<String, Vec<Metadata>>;
+/// Path lookups per (library key, path); `None` for libraries without an item listing.
+type PathCache = HashMap<(String, String), Option<Vec<Metadata>>>;
+
+impl Expectation {
+    /// Adds need the exact file; removes cover everything under a directory.
+    fn matcher(self) -> fn(&str, &str) -> bool {
+        match self {
+            Self::Present => path_matches,
+            Self::Absent => part_under,
+        }
+    }
+}
 
 #[derive(Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -171,6 +182,8 @@ struct Library {
     title: String,
     key: String,
     refreshing: Option<bool>,
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
     #[serde(rename = "scannedAt")]
     scanned_at: Option<u64>,
     #[serde(rename = "Location")]
@@ -244,17 +257,6 @@ fn has_matching_media(media: &[Media], path: &str) -> bool {
 /// directory even when its name looks like a file (`Mr. Robot`).
 fn part_under(part_file: &str, path: &str) -> bool {
     RuntimePath::new(part_file).starts_with(RuntimePath::new(path))
-}
-
-fn clean_search_term(term: &str) -> String {
-    term.split_whitespace()
-        .filter(|part| {
-            ["(", ")", "[", "]", "{", "}"]
-                .iter()
-                .all(|character| !part.contains(character))
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 fn live_matching_parts<'a>(
@@ -332,7 +334,8 @@ impl Plex {
         // remove last part of the key
         let key = key.rsplit_once('/').map(|x| x.0).unwrap_or(key);
 
-        let url = get_url(&self.url)?.join(&format!("{key}/allLeaves"))?;
+        let url =
+            get_url(&self.url)?.join(&format!("{}/allLeaves", key.trim_start_matches('/')))?;
 
         let res = client.get(url).perform().await?;
 
@@ -544,198 +547,115 @@ impl Plex {
         all_success
     }
 
-    /// Search results for `term`, with shows expanded to their episodes. Cached so a
-    /// batch (e.g. a season pack) issues one search and one `allLeaves` per show.
-    async fn search_candidates(
+    /// Items in `library` with a part whose file contains `path`, looked up with the
+    /// section `file` filter (independent of titles and search ranking). `None` when
+    /// the library type has no item listing to filter.
+    async fn list_by_path(
         &self,
-        term: &str,
-        cache: &mut SearchCache,
-    ) -> anyhow::Result<Vec<Metadata>> {
-        if let Some(candidates) = cache.get(term) {
-            return Ok(candidates.clone());
-        }
+        library: &Library,
+        path: &str,
+    ) -> anyhow::Result<Option<Vec<Metadata>>> {
+        let item_type = match library.kind.as_deref() {
+            Some("movie") => "1",
+            Some("show") => "4",
+            _ => return Ok(None),
+        };
 
         let client = self.get_client()?;
-        let mut url = get_url(&self.url)?.join("library/search")?;
+        let mut url = get_url(&self.url)?.join(&format!("library/sections/{}/all", library.key))?;
         url.query_pairs_mut()
-            .append_pair("includeCollections", "1")
-            .append_pair("includeExternalMedia", "1")
-            .append_pair("searchTypes", "movies,people,tv")
-            .append_pair("limit", "100")
-            .append_pair("query", term);
+            .append_pair("type", item_type)
+            .append_pair("file", path);
 
         let res = client.get(url).perform().await?;
-        let lib: SearchLibraryResponse = res.json().await?;
+        let lib: LibraryResponse = res.json().await?;
 
-        let mut candidates = vec![];
-        for item in lib
-            .media_container
-            .search_result
-            .into_iter()
-            .filter_map(|result| result.metadata)
-        {
-            if item.t == "show" {
-                let episodes = self.get_episodes(&item.key).await?;
-                candidates.extend(episodes.media_container.metadata.unwrap_or_default());
-            } else if item.media.is_some() {
-                candidates.push(item);
-            }
-        }
-
-        cache.insert(term.to_string(), candidates.clone());
-        Ok(candidates)
+        Ok(Some(lib.media_container.metadata.unwrap_or_default()))
     }
 
-    /// Live items with a part matching `path`, trying each term in order. With
-    /// `shrink` each term is shortened word by word until something matches.
+    /// Live items listing `path` across `libraries`, `None` when none of them
+    /// supports path lookups. Cached per round so a batch repeats no lookups.
     async fn find_live_items(
         &self,
+        libraries: &[Library],
         path: &str,
-        terms: &[String],
-        shrink: bool,
         matcher: fn(&str, &str) -> bool,
-        cache: &mut SearchCache,
-    ) -> anyhow::Result<Vec<Metadata>> {
-        for term in terms {
-            let mut term = term.clone();
+        cache: &mut PathCache,
+    ) -> anyhow::Result<Option<Vec<Metadata>>> {
+        let mut supported = false;
+        let mut matched = vec![];
 
-            while !term.is_empty() {
-                let mut matched = self
-                    .search_candidates(&term, cache)
-                    .await?
-                    .into_iter()
-                    .filter(|item| {
-                        live_matching_parts(std::slice::from_ref(item), path, matcher)
-                            .next()
-                            .is_some()
-                    })
-                    .collect::<Vec<_>>();
-
-                if !matched.is_empty() {
-                    matched.sort_by(|a, b| a.key.cmp(&b.key));
-                    matched.dedup_by(|a, b| a.key == b.key);
-                    return Ok(matched);
+        for library in libraries {
+            let cache_key = (library.key.clone(), path.to_string());
+            let items = match cache.get(&cache_key) {
+                Some(items) => items.clone(),
+                None => {
+                    let items = self.list_by_path(library, path).await?;
+                    cache.insert(cache_key, items.clone());
+                    items
                 }
+            };
 
-                if !shrink {
-                    break;
-                }
-
-                let mut words = term.split_whitespace().collect::<Vec<_>>();
-                words.pop();
-                term = words.join(" ");
-            }
+            let Some(items) = items else { continue };
+            supported = true;
+            matched.extend(items.into_iter().filter(|item| {
+                live_matching_parts(std::slice::from_ref(item), path, matcher)
+                    .next()
+                    .is_some()
+            }));
         }
 
-        Ok(vec![])
+        Ok(supported.then_some(matched))
     }
 
-    /// Search terms for a removed path. The path may be a directory whose name looks
-    /// like a file (`/tv/Mr. Robot`), so its own last component is tried as well.
-    fn remove_search_terms(&self, path: &str) -> anyhow::Result<Vec<String>> {
-        let mut terms = vec![self.get_search_term(path)?];
-        if let Some(last) = RuntimePath::new(path).normal_components().last() {
-            let term = clean_search_term(last);
-            if !term.is_empty() && !terms.contains(&term) {
-                terms.push(term);
-            }
-        }
-        Ok(terms)
-    }
-
-    /// Records what Plex lists for the path before scanning.
+    /// Records what Plex lists for the path before scanning. `None` when the path's
+    /// libraries cannot be verified (the event then keeps the scan-only behaviour).
     async fn prepare_verification(
         &self,
         ev_id: &str,
         path: &str,
         expectation: Expectation,
-        libraries: Vec<String>,
-        cache: &mut SearchCache,
+        libraries: Vec<Library>,
+        cache: &mut PathCache,
     ) -> anyhow::Result<Option<PendingVerification>> {
-        let mut pending = PendingVerification {
+        let matcher = expectation.matcher();
+        let Some(items) = self
+            .find_live_items(&libraries, path, matcher, cache)
+            .await?
+        else {
+            warn!("cannot verify '{path}': no movie or show library to look it up in");
+            return Ok(None);
+        };
+
+        let previous_sizes = (expectation == Expectation::Present && !items.is_empty())
+            .then(|| sorted_sizes(live_matching_parts(&items, path, matcher)));
+
+        Ok(Some(PendingVerification {
             id: ev_id.to_string(),
             path: path.to_string(),
             expectation,
             libraries,
-            stale_keys: vec![],
-            previous_sizes: None,
-        };
-
-        match expectation {
-            Expectation::Absent => {
-                let terms = self.remove_search_terms(path)?;
-                let items = self
-                    .find_live_items(path, &terms, true, part_under, cache)
-                    .await?;
-                if items.is_empty() {
-                    debug!("Plex lists nothing for removed '{path}'; nothing to verify");
-                    return Ok(None);
-                }
-                pending.stale_keys = items.into_iter().map(|item| item.key).collect();
-            }
-            Expectation::Present => {
-                let terms = [self.get_search_term(path)?];
-                let items = self
-                    .find_live_items(path, &terms, false, path_matches, cache)
-                    .await?;
-                if !items.is_empty() {
-                    pending.previous_sizes = Some(sorted_sizes(live_matching_parts(
-                        &items,
-                        path,
-                        path_matches,
-                    )));
-                }
-            }
-        }
-
-        Ok(Some(pending))
-    }
-
-    /// Whether the item at `key` still lists a live part at/under `path`.
-    async fn item_lists_path(&self, key: &str, path: &str) -> anyhow::Result<bool> {
-        let client = self.get_client()?;
-        let url = get_url(&self.url)?.join(key)?;
-
-        let res = client.get(url.clone()).send().await?;
-        if res.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(false);
-        }
-        let res = res
-            .error_for_status()
-            .with_context(|| format!("failed to get {url}"))?;
-
-        let lib: LibraryResponse = res.json().await?;
-        let items = lib.media_container.metadata.unwrap_or_default();
-        let listed = live_matching_parts(&items, path, part_under)
-            .next()
-            .is_some();
-        Ok(listed)
+            previous_sizes,
+        }))
     }
 
     /// Checks whether Plex reflects the expectation. Returns the live matching items
     /// (empty for removes) when reconciled.
     async fn check_reconciled(
         &self,
-        item: &mut PendingVerification,
-        final_round: bool,
+        item: &PendingVerification,
         scan_observed: bool,
-        cache: &mut SearchCache,
+        cache: &mut PathCache,
     ) -> anyhow::Result<Option<Vec<Metadata>>> {
+        let matcher = item.expectation.matcher();
+        let items = self
+            .find_live_items(&item.libraries, &item.path, matcher, cache)
+            .await?
+            .unwrap_or_default();
+
         match item.expectation {
-            Expectation::Absent => {
-                while let Some(key) = item.stale_keys.first().cloned() {
-                    if self.item_lists_path(&key, &item.path).await? {
-                        return Ok(None);
-                    }
-                    item.stale_keys.remove(0);
-                }
-                Ok(Some(vec![]))
-            }
+            Expectation::Absent => Ok(items.is_empty().then(Vec::new)),
             Expectation::Present => {
-                let terms = [self.get_search_term(&item.path)?];
-                let items = self
-                    .find_live_items(&item.path, &terms, final_round, path_matches, cache)
-                    .await?;
                 if items.is_empty() {
                     return Ok(None);
                 }
@@ -744,7 +664,7 @@ impl Plex {
                     None => true,
                     Some(previous) => {
                         scan_observed
-                            || sorted_sizes(live_matching_parts(&items, &item.path, path_matches))
+                            || sorted_sizes(live_matching_parts(&items, &item.path, matcher))
                                 != *previous
                     }
                 };
@@ -764,32 +684,53 @@ impl Plex {
         let deadline = tokio::time::Instant::now() + timeout;
         // Bounds a slow final round so a large batch cannot stall the runner.
         let hard_deadline = deadline + timeout.max(std::time::Duration::from_secs(10));
+
+        // Library scan state when the batch started, to recognise scans that start
+        // and finish between polls.
+        let baseline: HashMap<String, Option<u64>> = pending
+            .iter()
+            .flat_map(|item| item.libraries.iter())
+            .map(|library| (library.key.clone(), library.scanned_at))
+            .collect();
         let mut observed_updating: HashSet<String> = HashSet::new();
 
         loop {
             let final_round = tokio::time::Instant::now() >= deadline;
 
             let refreshing: HashSet<String> = match self.libraries().await {
-                Ok(libraries) => libraries
-                    .into_iter()
-                    .filter(|library| library.refreshing == Some(true))
-                    .map(|library| library.key)
-                    .collect(),
+                Ok(libraries) => {
+                    for library in &libraries {
+                        let rescanned = baseline
+                            .get(&library.key)
+                            .is_some_and(|before| library.scanned_at > *before);
+                        if rescanned || library.refreshing == Some(true) {
+                            observed_updating.insert(library.key.clone());
+                        }
+                    }
+                    libraries
+                        .into_iter()
+                        .filter(|library| library.refreshing == Some(true))
+                        .map(|library| library.key)
+                        .collect()
+                }
                 Err(e) => {
                     warn!("failed to get Plex library status while verifying: {e:#}");
                     HashSet::new()
                 }
             };
-            observed_updating.extend(refreshing.iter().cloned());
 
-            let mut cache = SearchCache::new();
+            let mut cache = PathCache::new();
             let mut still_pending = vec![];
 
-            for mut item in pending {
+            for item in pending {
                 // Results cannot have changed while the section is still updating;
                 // the final round checks regardless.
                 if tokio::time::Instant::now() >= hard_deadline
-                    || (!final_round && item.libraries.iter().any(|key| refreshing.contains(key)))
+                    || (!final_round
+                        && item
+                            .libraries
+                            .iter()
+                            .any(|library| refreshing.contains(&library.key)))
                 {
                     still_pending.push(item);
                     continue;
@@ -798,10 +739,10 @@ impl Plex {
                 let scan_observed = item
                     .libraries
                     .iter()
-                    .any(|key| observed_updating.contains(key));
+                    .any(|library| observed_updating.contains(&library.key));
 
                 match self
-                    .check_reconciled(&mut item, final_round, scan_observed, &mut cache)
+                    .check_reconciled(&item, scan_observed, &mut cache)
                     .await
                 {
                     Ok(Some(items)) => {
@@ -843,14 +784,14 @@ impl Plex {
 
     async fn refresh_item(&self, key: &str) -> anyhow::Result<()> {
         let client = self.get_client()?;
-        let url = get_url(&self.url)?.join(&format!("{key}/refresh"))?;
+        let url = get_url(&self.url)?.join(&format!("{}/refresh", key.trim_start_matches('/')))?;
 
         client.put(url).perform().await.map(|_| ())
     }
 
     async fn analyze_item(&self, key: &str) -> anyhow::Result<()> {
         let client = self.get_client()?;
-        let url = get_url(&self.url)?.join(&format!("{key}/analyze"))?;
+        let url = get_url(&self.url)?.join(&format!("{}/analyze", key.trim_start_matches('/')))?;
 
         client.put(url).perform().await.map(|_| ())
     }
@@ -922,7 +863,7 @@ impl TargetProcess for Plex {
         let mut succeeded: HashMap<String, bool> = HashMap::new();
         let mut cleanups: HashMap<String, LibraryCleanup> = HashMap::new();
         let mut verifications: Vec<PendingVerification> = vec![];
-        let mut prepare_cache = SearchCache::new();
+        let mut prepare_cache = PathCache::new();
 
         for ev in evs {
             let succeeded_entry = succeeded.entry(ev.id.clone()).or_insert(true);
@@ -938,29 +879,25 @@ impl TargetProcess for Plex {
                 continue;
             }
 
-            let verify_expectation = if self.verify.enabled {
+            let mut verify_expectation = if self.verify.enabled {
                 expectation(ev)
             } else {
                 None
             };
 
             if let Some(expectation) = verify_expectation {
-                let library_keys = matched_libraries
-                    .iter()
-                    .map(|library| library.key.clone())
-                    .collect();
                 match self
                     .prepare_verification(
                         &ev.id,
                         &ev_path,
                         expectation,
-                        library_keys,
+                        matched_libraries.clone(),
                         &mut prepare_cache,
                     )
                     .await
                 {
                     Ok(Some(pending)) => verifications.push(pending),
-                    Ok(None) => {}
+                    Ok(None) => verify_expectation = None,
                     Err(e) => {
                         error!("failed to read Plex state before scanning '{ev_path}': {e:#}");
                         *succeeded_entry = false;
@@ -1126,6 +1063,7 @@ mod tests {
             title: "Movies".to_string(),
             key: "library_key_movies".to_string(),
             refreshing: None,
+            kind: None,
             scanned_at: None,
             location: vec![Location {
                 path: "/media/movies".to_string(),
@@ -1141,6 +1079,7 @@ mod tests {
                 title: "Movies".to_string(),
                 key: "library_key_movies".to_string(),
                 refreshing: None,
+                kind: None,
                 scanned_at: None,
                 location: vec![Location {
                     path: "/media/movies".to_string(),
@@ -1150,6 +1089,7 @@ mod tests {
                 title: "Movies".to_string(),
                 key: "library_key_movies_4k".to_string(),
                 refreshing: None,
+                kind: None,
                 scanned_at: None,
                 location: vec![Location {
                     path: "/media/movies/4k".to_string(),
@@ -1171,6 +1111,7 @@ mod tests {
                 title: "Movies".to_string(),
                 key: "movies".to_string(),
                 refreshing: None,
+                kind: None,
                 scanned_at: None,
                 location: vec![Location {
                     path: r"\\server\media".to_string(),
@@ -1180,6 +1121,7 @@ mod tests {
                 title: "4K Movies".to_string(),
                 key: "movies-4k".to_string(),
                 refreshing: None,
+                kind: None,
                 scanned_at: None,
                 location: vec![Location {
                     path: r"\\SERVER\MEDIA\4K".to_string(),
