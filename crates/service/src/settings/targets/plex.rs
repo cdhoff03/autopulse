@@ -290,31 +290,26 @@ fn scan_directory(path: &str) -> &str {
     RuntimePath::new(path).parent_or_self().as_str()
 }
 
-/// Video and sidecar extensions Plex movie/show libraries index. Used where a
-/// syntactic "has an extension" check would misread folders like `Mr. Robot`.
-const MEDIA_EXTENSIONS: &[&str] = &[
-    "3gp", "asf", "avi", "divx", "flv", "iso", "m2ts", "m4v", "mkv", "mov", "mp4", "mpeg", "mpg",
-    "mts", "ogm", "ogv", "rmvb", "ts", "vob", "webm", "wmv", "ass", "idx", "smi", "srt", "ssa",
-    "sub", "sup", "vtt",
-];
-
-fn has_media_extension(path: RuntimePath<'_>) -> bool {
+/// Whether the last component ends in something shaped like a file extension:
+/// 1-5 ASCII alphanumerics after a non-empty stem. Folder names such as
+/// `Mr. Robot` or `Dr. No (1962)` fail this (space, parentheses); ambiguous
+/// names (`S.H.I.E.L.D`, `Show.S01`) count as files, which only over-scans.
+fn has_file_extension(path: RuntimePath<'_>) -> bool {
     path.file_name()
         .and_then(|name| name.rsplit_once('.'))
         .is_some_and(|(stem, extension)| {
             !stem.is_empty()
-                && MEDIA_EXTENSIONS
-                    .iter()
-                    .any(|known| known.eq_ignore_ascii_case(extension))
+                && (1..=5).contains(&extension.len())
+                && extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
         })
 }
 
 /// Remove scans target the top-level folder under the most specific matching
 /// library location, whose parent (the location) exists even when the arr
 /// deleted the whole show/movie folder. A path directly under the location is
-/// scanned itself unless it has a media extension (a loose file scans the
-/// location), so a dotted folder such as `Mr. Robot` or `Dr. No (1962)` does not
-/// trigger a whole-library scan.
+/// scanned itself (trailing separators dropped) unless it looks like a file (a
+/// loose file scans the location), so a dotted folder such as `Mr. Robot` or
+/// `Dr. No (1962)` does not trigger a whole-library scan.
 fn remove_scan_directory<'a>(path: &'a str, library: &Library) -> &'a str {
     let event_path = RuntimePath::new(path);
     let root = library
@@ -330,9 +325,11 @@ fn remove_scan_directory<'a>(path: &'a str, library: &Library) -> &'a str {
             .prefix(root + 1)
             .map_or_else(|| scan_directory(path), |top| top.as_str()),
         Some(root)
-            if event_path.component_count() == root + 1 && !has_media_extension(event_path) =>
+            if event_path.component_count() == root + 1 && !has_file_extension(event_path) =>
         {
-            path
+            event_path
+                .prefix(root + 1)
+                .map_or(path, |folder| folder.as_str())
         }
         _ => scan_directory(path),
     }
@@ -1273,11 +1270,15 @@ mod tests {
             // Dotted folders directly under the location scan themselves.
             ("/media/tv/Mr. Robot", "/media/tv/Mr. Robot"),
             ("/media/tv/Dr. No (1962)", "/media/tv/Dr. No (1962)"),
-            ("/media/tv/Mr. Robot/", "/media/tv/Mr. Robot/"),
+            ("/media/tv/Mr. Robot/", "/media/tv/Mr. Robot"),
             ("/media/tv/.hidden", "/media/tv/.hidden"),
-            // Loose media files directly under the location scan the location.
+            // Anything shaped like a file directly under the location scans the
+            // location: listed or not, and ambiguous scene-style names.
             ("/media/tv/Film.2020.MKV", "/media/tv"),
             ("/media/tv/Film.2020.en.srt", "/media/tv"),
+            ("/media/tv/clip.m2v", "/media/tv"),
+            ("/media/tv/track.flac", "/media/tv"),
+            ("/media/tv/Show.Name.S01", "/media/tv"),
             // `..` falls back instead of naming the wrong show folder.
             ("/media/tv/Show/../Other/e.mkv", "/media/tv/Show/../Other"),
             ("/media/tv/file.mkv", "/media/tv"),
@@ -1300,7 +1301,15 @@ mod tests {
             remove_scan_directory(r"\\server\media\TV\Show\Season 1\S01E01.mkv", &unc),
             r"\\server\media\TV\Show"
         );
+        assert_eq!(
+            remove_scan_directory(r"\\server\media\TV\Dr. No (1962)", &unc),
+            r"\\server\media\TV\Dr. No (1962)"
+        );
         let drive = library_at(&[r"D:\TV Shows"]);
+        assert_eq!(
+            remove_scan_directory(r"D:\TV Shows\Mr. Robot\", &drive),
+            r"D:\TV Shows\Mr. Robot"
+        );
         assert_eq!(
             remove_scan_directory(r"d:\tv shows\Breaking Bad\Season 1\e.mkv", &drive),
             r"d:\tv shows\Breaking Bad"
