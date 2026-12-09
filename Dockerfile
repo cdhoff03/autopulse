@@ -1,7 +1,8 @@
 ARG IMAGE_TAG=3.24
 FROM alpine:${IMAGE_TAG} AS runtime
 
-RUN apk add --no-cache \
+# Pull patched Alpine packages so base-image CVEs fixed upstream ship in this image.
+RUN apk upgrade --no-cache && apk add --no-cache \
     su-exec \
     tini \
     tzdata \
