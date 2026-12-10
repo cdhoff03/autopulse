@@ -72,11 +72,12 @@ pub struct Plex {
 ///
 /// A long library refresh (for example a full section refresh analysing new media)
 /// can outlast every retry, and Plex ignores targeted scans meanwhile. With
-/// `busy_timeout` set, an event that is still unreconciled while one of its libraries
-/// is refreshing is deferred instead: it is retried after `busy_interval` seconds
-/// without spending a retry, and its scan is re-sent then. If the library was already
-/// refreshing before the scan, the attempt checks once and defers without waiting for
-/// `timeout`. Deferral stops `busy_timeout` seconds after the event was queued; after
+/// `busy_timeout` set, an event that is still unreconciled while any library is
+/// refreshing is deferred instead: it is retried after `busy_interval` seconds
+/// without spending a retry, and its scan is re-sent then. Any library counts because
+/// Plex runs one scan at a time, so a long TV refresh also holds back Movies scans. If
+/// a library was already refreshing before the scan, the attempt checks once and
+/// defers without waiting for `timeout`. Deferral stops `busy_timeout` seconds after the event was queued; after
 /// that, failures count again so a wedged library still ends in a visible failure.
 ///
 /// ```yml
@@ -231,7 +232,7 @@ struct LibraryCleanup {
     scanned_at: Option<u64>,
     event_ids: HashSet<String>,
     scan_failed: bool,
-    /// Library was already refreshing before our scans.
+    /// A library (any, as Plex scans one at a time) was refreshing before our scans.
     busy: bool,
     /// Every event is verified and may be deferred while the library is busy.
     all_deferrable: bool,
@@ -781,6 +782,7 @@ impl Plex {
     async fn verify_events(
         &self,
         mut pending: Vec<PendingVerification>,
+        busy_before: &HashSet<String>,
         succeeded: &mut HashMap<String, bool>,
         deferred: &mut HashSet<String>,
     ) {
@@ -840,6 +842,9 @@ impl Plex {
             }
             let is_refreshing =
                 |key: &str| refreshing.as_ref().is_some_and(|keys| keys.contains(key));
+            // A library refreshing since before our scans is a long refresh; Plex scans
+            // one library at a time, so it likely held back or dropped ours.
+            let long_refresh = busy_before.iter().any(|key| is_refreshing(key));
 
             let mut cache = PathCache::new();
             let mut still_pending = vec![];
@@ -849,12 +854,8 @@ impl Plex {
                     .libraries
                     .iter()
                     .any(|library| is_refreshing(&library.key));
-                // A library refreshing since before our scan is a long refresh that
-                // likely ignored it: check once, then defer instead of waiting.
-                let busy_before_scan = item.can_defer
-                    && item.libraries.iter().any(|library| {
-                        is_refreshing(&library.key) && !baseline.contains_key(&library.key)
-                    });
+                // During a long refresh: check once, then defer instead of waiting.
+                let busy_before_scan = item.can_defer && long_refresh;
 
                 // Results cannot have changed while the section is still updating;
                 // the final round checks regardless.
@@ -913,15 +914,14 @@ impl Plex {
         }
 
         for item in pending {
+            // Any refreshing library may hold back this event's scan.
             let busy = item.can_defer
-                && last_refreshing.as_ref().is_some_and(|keys| {
-                    item.libraries
-                        .iter()
-                        .any(|library| keys.contains(&library.key))
-                });
+                && last_refreshing
+                    .as_ref()
+                    .is_some_and(|keys| !keys.is_empty());
             if busy {
                 warn!(
-                    "Plex has not reconciled {:?} for '{}' while its library is refreshing; deferring without spending a retry",
+                    "Plex has not reconciled {:?} for '{}' while a library is refreshing; deferring without spending a retry",
                     item.expectation, item.path
                 );
                 deferred.insert(item.id.clone());
@@ -1022,6 +1022,12 @@ impl Plex {
     /// Processes `evs`, also reporting events deferred because a library was busy.
     pub async fn process_outcome(&self, evs: &[&ScanEvent]) -> anyhow::Result<PlexOutcome> {
         let libraries = self.libraries().await.context("failed to get libraries")?;
+        // Plex runs one scan at a time, so a refresh in any library holds back ours.
+        let busy_before: HashSet<String> = libraries
+            .iter()
+            .filter(|library| library.refreshing == Some(true))
+            .map(|library| library.key.clone())
+            .collect();
 
         let mut succeeded: HashMap<String, bool> = HashMap::new();
         let mut cleanups: HashMap<String, LibraryCleanup> = HashMap::new();
@@ -1109,7 +1115,7 @@ impl Plex {
                                 scanned_at: library.scanned_at,
                                 event_ids: HashSet::new(),
                                 scan_failed: false,
-                                busy: library.refreshing == Some(true),
+                                busy: !busy_before.is_empty(),
                                 all_deferrable: true,
                             });
                     cleanup.event_ids.insert(ev.id.clone());
@@ -1174,7 +1180,7 @@ impl Plex {
                 // fail events that can be deferred instead. Defer them so the trash
                 // is emptied once the library is idle.
                 warn!(
-                    "Plex library '{key}' is busy refreshing; deferring {} event(s) and their trash cleanup without spending a retry",
+                    "Plex is busy refreshing a library; deferring {} event(s) and the trash cleanup of library '{key}' without spending a retry",
                     cleanup.event_ids.len()
                 );
                 for id in cleanup.event_ids {
@@ -1202,7 +1208,7 @@ impl Plex {
         // Only verify events whose scan (and cleanup) succeeded; the rest already retry.
         verifications.retain(|item| succeeded.get(&item.id).copied().unwrap_or(false));
         if !verifications.is_empty() {
-            self.verify_events(verifications, &mut succeeded, &mut deferred)
+            self.verify_events(verifications, &busy_before, &mut succeeded, &mut deferred)
                 .await;
         }
 

@@ -1328,3 +1328,96 @@ async fn long_refresh_defers_only_the_unreconciled_events_of_a_batch() {
         (vec!["one".to_string()], vec!["two".to_string()])
     );
 }
+
+/// TV (the event's library) idle; Movies refreshing. Plex scans one library at a
+/// time, so the Movies refresh holds back the TV scan.
+fn other_library_refreshing() -> Value {
+    let mut result = libraries(json!(false));
+    result["MediaContainer"]["Directory"][1]["refreshing"] = json!(true);
+    result
+}
+
+#[tokio::test]
+async fn long_refresh_of_another_library_defers_without_waiting() {
+    let ev = kind_event("one", "add");
+    let started = std::time::Instant::now();
+    assert_eq!(
+        outcome(
+            busy_verify(30, 3600),
+            &[&ev],
+            vec![
+                (LIBRARIES, 200, other_library_refreshing()),
+                (lookup(ONE), 200, none_listed()),
+                (SCAN, 200, json!({})),
+                (LIBRARIES, 200, other_library_refreshing()),
+                (lookup(ONE), 200, none_listed()),
+            ]
+        )
+        .await,
+        (vec![], vec!["one".to_string()])
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+}
+
+#[tokio::test]
+async fn another_library_refreshing_at_the_timeout_defers() {
+    let ev = kind_event("one", "remove");
+    assert_eq!(
+        outcome(
+            busy_verify(0, 3600),
+            &[&ev],
+            vec![
+                (LIBRARIES, 200, libraries(json!(false))),
+                (lookup(ONE), 200, listed(ONE)),
+                (SCAN, 200, json!({})),
+                (LIBRARIES, 200, other_library_refreshing()),
+                (lookup(ONE), 200, listed(ONE)),
+            ]
+        )
+        .await,
+        (vec![], vec!["one".to_string()])
+    );
+}
+
+#[tokio::test]
+async fn another_library_refreshing_still_fails_without_busy_timeout() {
+    let ev = kind_event("one", "add");
+    assert_eq!(
+        outcome(
+            busy_verify(0, 0),
+            &[&ev],
+            vec![
+                (LIBRARIES, 200, other_library_refreshing()),
+                (lookup(ONE), 200, none_listed()),
+                (SCAN, 200, json!({})),
+                (LIBRARIES, 200, other_library_refreshing()),
+                (lookup(ONE), 200, none_listed()),
+            ]
+        )
+        .await,
+        (vec![], vec![])
+    );
+}
+
+#[tokio::test]
+async fn another_library_refreshing_defers_trash_cleanup() {
+    // The cleanup would wait for a TV scan that Plex holds behind the Movies refresh.
+    let ev = kind_event("one", "remove");
+    let mut extra = busy_verify(30, 3600);
+    extra["empty_trash"] = json!(true);
+    let started = std::time::Instant::now();
+    assert_eq!(
+        outcome(
+            extra,
+            &[&ev],
+            vec![
+                (LIBRARIES, 200, other_library_refreshing()),
+                (lookup(ONE), 200, listed(ONE)),
+                (SCAN, 200, json!({})),
+            ]
+        )
+        .await,
+        (vec![], vec!["one".to_string()])
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
