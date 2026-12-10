@@ -1421,3 +1421,46 @@ async fn another_library_refreshing_defers_trash_cleanup() {
     );
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
 }
+
+#[tokio::test]
+async fn idle_library_event_still_reconciles_while_another_library_refreshes() {
+    // Without deferral the event's own (idle) library is still polled as before.
+    let ev = kind_event("one", "remove");
+    assert_eq!(
+        outcome(
+            busy_verify(0, 0),
+            &[&ev],
+            vec![
+                (LIBRARIES, 200, other_library_refreshing()),
+                (lookup(ONE), 200, listed(ONE)),
+                (SCAN, 200, json!({})),
+                (LIBRARIES, 200, other_library_refreshing()),
+                (lookup(ONE), 200, none_listed()),
+            ]
+        )
+        .await,
+        (vec!["one".to_string()], vec![])
+    );
+}
+
+#[tokio::test]
+async fn failed_status_read_does_not_defer() {
+    // No library status after the scan: nothing proves Plex is busy, so the event
+    // spends a retry instead of deferring.
+    let ev = kind_event("one", "add");
+    assert_eq!(
+        outcome(
+            busy_verify(0, 3600),
+            &[&ev],
+            vec![
+                (LIBRARIES, 200, other_library_refreshing()),
+                (lookup(ONE), 200, none_listed()),
+                (SCAN, 200, json!({})),
+                (LIBRARIES, 500, json!({})),
+                (lookup(ONE), 200, none_listed()),
+            ]
+        )
+        .await,
+        (vec![], vec![])
+    );
+}

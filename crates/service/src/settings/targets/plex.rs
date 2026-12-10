@@ -77,8 +77,11 @@ pub struct Plex {
 /// without spending a retry, and its scan is re-sent then. Any library counts because
 /// Plex runs one scan at a time, so a long TV refresh also holds back Movies scans. If
 /// a library was already refreshing before the scan, the attempt checks once and
-/// defers without waiting for `timeout`. Deferral stops `busy_timeout` seconds after the event was queued; after
-/// that, failures count again so a wedged library still ends in a visible failure.
+/// defers without waiting for `timeout`; this trades latency (one `busy_interval`)
+/// for retry budget. The end-of-attempt check uses the last successful library
+/// status read. Deferral stops `busy_timeout` seconds after the event was queued;
+/// after that, failures count again so a wedged library still ends in a visible
+/// failure.
 ///
 /// ```yml
 /// targets:
@@ -102,7 +105,7 @@ pub struct Verify {
     pub timeout: u64,
     /// Seconds between verification checks, minimum 1 (default: 2)
     pub interval: u64,
-    /// Seconds after an event was queued during which a refreshing library defers it
+    /// Seconds after an event was queued during which any refreshing library defers it
     /// without spending a retry; 0 disables deferral (default: 0)
     pub busy_timeout: u64,
     /// Seconds before a deferred event is retried, minimum 1 (default: 60)
@@ -234,7 +237,7 @@ struct LibraryCleanup {
     scan_failed: bool,
     /// A library (any, as Plex scans one at a time) was refreshing before our scans.
     busy: bool,
-    /// Every event is verified and may be deferred while the library is busy.
+    /// Every event is verified and may be deferred while any library is busy.
     all_deferrable: bool,
 }
 
@@ -889,7 +892,7 @@ impl Plex {
                     }
                     Ok(None) if busy_before_scan => {
                         warn!(
-                            "Plex library is busy refreshing; deferring {:?} for '{}' without spending a retry",
+                            "Plex is busy refreshing a library; deferring {:?} for '{}' without spending a retry",
                             item.expectation, item.path
                         );
                         deferred.insert(item.id.clone());
